@@ -395,7 +395,7 @@ services:
         max-file: '5'
 
   jaeger:
-    image: jaegertracing/all-in-one:1.62
+    image: jaegertracing/all-in-one:1.62.0
     restart: unless-stopped
     ports:
       - '${OPS_BIND_IP:-127.0.0.1}:16686:16686'

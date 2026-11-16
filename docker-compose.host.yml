@@ -1,0 +1,15 @@
+# Linux fallback when host firewall blocks container-to-host metrics scraping.
+# Usage: sudo docker compose -f docker-compose.yml -f docker-compose.host.yml up -d --wait
+services:
+  prometheus:
+    network_mode: host
+    ports: !reset []
+    extra_hosts:
+      host.docker.internal: 127.0.0.1
+  grafana:
+    network_mode: host
+    ports: !reset []
+    environment:
+      GF_SERVER_HTTP_PORT: 3001
+    volumes:
+      - ./config/grafana/datasources.host.yml:/etc/grafana/provisioning/datasources/datasources.yml

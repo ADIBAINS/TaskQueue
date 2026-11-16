@@ -20,7 +20,10 @@
     "docker:build": "docker compose build",
     "docker:up": "docker compose up -d",
     "docker:down": "docker compose down",
-    "clean": "pnpm -r exec rm -rf dist node_modules/.cache"
+    "clean": "pnpm -r exec rm -rf dist node_modules/.cache",
+    "start": "node scripts/start.mjs",
+    "test:live": "node scripts/verify-live.mjs",
+    "prestart": "pnpm build"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
@@ -28,7 +31,7 @@
     "prettier": "^3.4.0"
   },
   "engines": {
-    "node": ">=20.0.0",
+    "node": ">=20.12.0",
     "pnpm": ">=9.0.0"
   }
 }

@@ -123,7 +123,7 @@ services:
   # --- Distributed Tracing ---
 
   jaeger:
-    image: jaegertracing/all-in-one:1.62
+    image: jaegertracing/all-in-one:1.62.0
     container_name: tq-jaeger
     ports:
       - '16686:16686' # UI
