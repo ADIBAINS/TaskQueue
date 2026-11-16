@@ -276,7 +276,10 @@ export async function startWorker(
 ): Promise<void> {
   const redis = getRedisClient(config.redis);
   const producer = await getProducer(config.kafka);
-  const queue = new WorkerQueue(redis, config.workerType);
+  // BLPOP blocks every subsequent command on its connection. Keep lifecycle,
+  // lock renewal and heartbeat operations on the ordinary client.
+  const blockingRedis = redis.duplicate();
+  const queue = new WorkerQueue(blockingRedis, config.workerType);
   const semaphore = new Semaphore(config.maxConcurrency);
   const workerId = `${config.workerType}-worker-${uuidv4().slice(0, 8)}`;
 
@@ -334,6 +337,7 @@ export async function startWorker(
     clearInterval(heartbeatTimer);
     clearInterval(reclaimer);
     metricsServer.close();
+    blockingRedis.disconnect();
   });
 }
 

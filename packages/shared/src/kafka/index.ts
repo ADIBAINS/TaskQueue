@@ -1,4 +1,11 @@
-import { Kafka, type Producer, type Consumer, type EachMessageHandler, logLevel } from 'kafkajs';
+import {
+  Kafka,
+  type Producer,
+  type Consumer,
+  type EachMessageHandler,
+  logLevel,
+  Partitioners,
+} from 'kafkajs';
 import { createLogger } from '../logger/index.js';
 
 const log = createLogger('kafka');
@@ -55,6 +62,8 @@ export async function getProducer(config: KafkaConfig): Promise<Producer> {
     allowAutoTopicCreation: false,
     maxInFlightRequests: 5,
     idempotent: true,
+    createPartitioner: Partitioners.DefaultPartitioner,
+    retry: { retries: Number.MAX_SAFE_INTEGER },
   });
 
   await producerInstance.connect();

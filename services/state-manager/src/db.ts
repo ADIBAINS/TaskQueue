@@ -1,3 +1,4 @@
+import { canTransition } from './transitions.js';
 import { Pool } from 'pg';
 import { createLogger } from '@taskqueue/shared';
 import type { Job, JobStatus, DLQEntry, CronJob } from '@taskqueue/shared';
@@ -87,6 +88,10 @@ export async function updateJobStatus(
     }
 
     const previousStatus = existing.rows[0]!.status as JobStatus;
+    if (!canTransition(previousStatus, status)) {
+      await client.query('COMMIT');
+      return rowToJob(existing.rows[0]!);
+    }
     const updates: string[] = ['status = $2', 'updated_at = NOW()'];
     const values: unknown[] = [jobId, status];
     let paramIndex = 3;
@@ -279,7 +284,7 @@ function rowToJob(row: Record<string, unknown>): Job {
     idempotencyKey: (row.idempotency_key as string) || null,
     correlationId: row.correlation_id as string,
     retryCount: (row.retry_count as number) || 0,
-    maxRetries: (row.max_retries as number) || 3,
+    maxRetries: (row.max_retries as number) ?? 3,
     scheduledAt: (row.scheduled_at as string) || null,
     startedAt: (row.started_at as string) || null,
     completedAt: (row.completed_at as string) || null,

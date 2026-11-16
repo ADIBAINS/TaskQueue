@@ -165,7 +165,7 @@ export async function startScheduler(config: SchedulerConfig): Promise<void> {
 
       const job: Job = JSON.parse(cachedJob);
 
-      if (job.retryCount < (job.maxRetries || DEFAULT_MAX_RETRIES)) {
+      if (job.retryCount < (job.maxRetries ?? DEFAULT_MAX_RETRIES)) {
         const delay = getRetryDelay(job.retryCount);
         const executeAt = Date.now() + delay;
         const enqueued: EnqueuedJob = { job, priority: job.priority, enqueuedAt: Date.now() };
@@ -186,7 +186,7 @@ export async function startScheduler(config: SchedulerConfig): Promise<void> {
 
         await publishMessage(producer, KAFKA_TOPICS.JOB_FAILED, jobId, {
           jobId,
-          errorMessage: `Max retries (${job.maxRetries || DEFAULT_MAX_RETRIES}) exceeded`,
+          errorMessage: `Max retries (${job.maxRetries ?? DEFAULT_MAX_RETRIES}) exceeded`,
           correlationId: job.correlationId,
         });
       }

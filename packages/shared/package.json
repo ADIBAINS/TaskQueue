@@ -6,28 +6,34 @@
   "types": "./dist/index.d.ts",
   "exports": {
     ".": {
+      "types": "./dist/index.d.ts",
       "import": "./dist/index.js",
-      "types": "./dist/index.d.ts"
+      "require": "./dist/index.js"
     },
     "./queue": {
+      "types": "./dist/queue/index.d.ts",
       "import": "./dist/queue/index.js",
-      "types": "./dist/queue/index.d.ts"
+      "require": "./dist/queue/index.js"
     },
     "./types": {
+      "types": "./dist/types/index.d.ts",
       "import": "./dist/types/index.js",
-      "types": "./dist/types/index.d.ts"
+      "require": "./dist/types/index.js"
     },
     "./kafka": {
+      "types": "./dist/kafka/index.d.ts",
       "import": "./dist/kafka/index.js",
-      "types": "./dist/kafka/index.d.ts"
+      "require": "./dist/kafka/index.js"
     },
     "./redis": {
+      "types": "./dist/redis/index.d.ts",
       "import": "./dist/redis/index.js",
-      "types": "./dist/redis/index.d.ts"
+      "require": "./dist/redis/index.js"
     },
     "./logger": {
+      "types": "./dist/logger/index.d.ts",
       "import": "./dist/logger/index.js",
-      "types": "./dist/logger/index.d.ts"
+      "require": "./dist/logger/index.js"
     }
   },
   "scripts": {

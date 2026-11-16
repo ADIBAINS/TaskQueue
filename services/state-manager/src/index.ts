@@ -143,7 +143,7 @@ async function handleStateChange(
   }
 
   await stateStore.updateJobFull(jobId, {
-    status: newStatus,
+    status: job.status,
     workerId: job.workerId,
     startedAt: job.startedAt,
   });
@@ -157,8 +157,8 @@ async function handleJobCompleted(
 ): Promise<void> {
   const jobId = value.jobId as string;
   const job = await updateJobStatus(jobId, 'SUCCESS', value.metadata as Record<string, unknown>);
-  if (!job) {
-    logCtx.warn({ jobId }, 'Job not found for completion');
+  if (!job || job.status !== 'SUCCESS') {
+    logCtx.warn({ jobId }, 'Job unavailable for completion');
     return;
   }
 
@@ -193,6 +193,8 @@ async function handleJobFailed(
     logCtx.warn({ jobId }, 'Job not found for failure');
     return;
   }
+
+  if (['SUCCESS', 'DEAD', 'CANCELLED'].includes(existingJob.status)) return;
 
   const isDead = existingJob.retryCount + 1 >= existingJob.maxRetries;
   const newStatus = isDead ? 'DEAD' : 'FAILED';

@@ -4,6 +4,11 @@ settings:
   autoInstallPeers: true
   excludeLinksFromLockfile: false
 
+patchedDependencies:
+  kafkajs@2.2.4:
+    hash: 744e980946c16f31e29b473dfcbbc06401348981650f86eca847247a63e6966b
+    path: patches/kafkajs@2.2.4.patch
+
 importers:
 
   .:
@@ -46,7 +51,7 @@ importers:
         version: 5.10.1
       kafkajs:
         specifier: ^2.2.0
-        version: 2.2.4
+        version: 2.2.4(patch_hash=744e980946c16f31e29b473dfcbbc06401348981650f86eca847247a63e6966b)
       pg:
         specifier: ^8.13.0
         version: 8.21.0
@@ -101,7 +106,7 @@ importers:
         version: 9.0.3
       kafkajs:
         specifier: ^2.2.0
-        version: 2.2.4
+        version: 2.2.4(patch_hash=744e980946c16f31e29b473dfcbbc06401348981650f86eca847247a63e6966b)
       pg:
         specifier: ^8.21.0
         version: 8.21.0
@@ -191,7 +196,7 @@ importers:
         version: link:../../packages/shared
       kafkajs:
         specifier: ^2.2.0
-        version: 2.2.4
+        version: 2.2.4(patch_hash=744e980946c16f31e29b473dfcbbc06401348981650f86eca847247a63e6966b)
       ws:
         specifier: ^8.18.0
         version: 8.20.1
@@ -219,7 +224,7 @@ importers:
         version: 5.5.0
       kafkajs:
         specifier: ^2.2.0
-        version: 2.2.4
+        version: 2.2.4(patch_hash=744e980946c16f31e29b473dfcbbc06401348981650f86eca847247a63e6966b)
       pg:
         specifier: ^8.21.0
         version: 8.21.0
@@ -247,7 +252,7 @@ importers:
         version: 5.10.1
       kafkajs:
         specifier: ^2.2.0
-        version: 2.2.4
+        version: 2.2.4(patch_hash=744e980946c16f31e29b473dfcbbc06401348981650f86eca847247a63e6966b)
       pg:
         specifier: ^8.13.0
         version: 8.21.0
@@ -272,7 +277,7 @@ importers:
         version: link:../../packages/shared
       kafkajs:
         specifier: ^2.2.0
-        version: 2.2.4
+        version: 2.2.4(patch_hash=744e980946c16f31e29b473dfcbbc06401348981650f86eca847247a63e6966b)
       uuid:
         specifier: ^10.0.0
         version: 10.0.0
@@ -294,7 +299,7 @@ importers:
         version: link:../../packages/shared
       kafkajs:
         specifier: ^2.2.0
-        version: 2.2.4
+        version: 2.2.4(patch_hash=744e980946c16f31e29b473dfcbbc06401348981650f86eca847247a63e6966b)
       uuid:
         specifier: ^10.0.0
         version: 10.0.0
@@ -319,7 +324,7 @@ importers:
         version: link:../../packages/shared
       kafkajs:
         specifier: ^2.2.0
-        version: 2.2.4
+        version: 2.2.4(patch_hash=744e980946c16f31e29b473dfcbbc06401348981650f86eca847247a63e6966b)
       sharp:
         specifier: ^0.33.0
         version: 0.33.5
@@ -3229,7 +3234,7 @@ snapshots:
       jwa: 2.0.1
       safe-buffer: 5.2.1
 
-  kafkajs@2.2.4: {}
+  kafkajs@2.2.4(patch_hash=744e980946c16f31e29b473dfcbbc06401348981650f86eca847247a63e6966b): {}
 
   lodash.camelcase@4.3.0: {}
 

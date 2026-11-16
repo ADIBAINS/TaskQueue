@@ -1,5 +1,7 @@
+import { webhookTarget } from './webhook-policy.js';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { OPEN as WS_OPEN } from 'ws';
+import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import {
   createLogger,
@@ -35,12 +37,12 @@ export async function startNotifier(config: NotifierConfig): Promise<void> {
 
   // WebSocket Server
   const server = createServer();
-  const wss = new WebSocketServer({ server });
+  const wss = new WebSocketServer({ server, maxPayload: 16384 });
 
   const clients = new Map<string, ClientSubscription>();
 
   wss.on('connection', (ws, req) => {
-    const clientId = (req.headers['x-client-id'] as string) || `client_${Date.now()}`;
+    const clientId = randomUUID();
     const subscription: ClientSubscription = {
       ws,
       jobIds: new Set(),
@@ -52,7 +54,12 @@ export async function startNotifier(config: NotifierConfig): Promise<void> {
     ws.on('message', (raw) => {
       try {
         const msg = JSON.parse(raw.toString());
-        if (msg.type === 'subscribe' && msg.jobId) {
+        if (
+          msg.type === 'subscribe' &&
+          typeof msg.jobId === 'string' &&
+          msg.jobId.length <= 100 &&
+          subscription.jobIds.size < 1000
+        ) {
           subscription.jobIds.add(msg.jobId);
           log.info({ clientId, jobId: msg.jobId }, 'Client subscribed to job');
           ws.send(JSON.stringify({ type: 'subscribed', jobId: msg.jobId }));
@@ -154,7 +161,9 @@ startNotifier({
  */
 async function sendWebhook(url: string, payload: Record<string, unknown>): Promise<void> {
   try {
-    const response = await fetch(url, {
+    const target = webhookTarget(url, process.env.WEBHOOK_ALLOWED_ORIGINS || '');
+    const response = await fetch(target, {
+      redirect: 'error',
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),

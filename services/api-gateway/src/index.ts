@@ -41,6 +41,22 @@ export interface APIGatewayConfig {
  */
 export async function startAPIGateway(config: APIGatewayConfig): Promise<void> {
   const app = express();
+  // Express 4 does not forward rejected async handlers to error middleware.
+  for (const method of ['get', 'post', 'delete'] as const) {
+    const register = app[method].bind(app) as Function;
+    (app as any)[method] = (path: string, ...handlers: express.RequestHandler[]) =>
+      register(
+        path,
+        ...handlers.map(
+          (handler) =>
+            (req: express.Request, res: express.Response, next: express.NextFunction) => {
+              Promise.resolve()
+                .then(() => handler(req, res, next))
+                .catch(next);
+            },
+        ),
+      );
+  }
   const producer = await getProducer(config.kafka);
   const redis = getRedisClient(config.redis);
 
@@ -105,8 +121,23 @@ export async function startAPIGateway(config: APIGatewayConfig): Promise<void> {
         return;
       }
 
-      if (scheduledAt && isNaN(Date.parse(scheduledAt))) {
+      if (
+        scheduledAt != null &&
+        (typeof scheduledAt !== 'string' || isNaN(Date.parse(scheduledAt)))
+      ) {
         res.status(400).json({ error: 'Invalid scheduledAt date' });
+        return;
+      }
+
+      if (
+        idempotencyKey != null &&
+        (typeof idempotencyKey !== 'string' ||
+          !idempotencyKey.trim() ||
+          idempotencyKey.length > 255)
+      ) {
+        res
+          .status(400)
+          .json({ error: 'idempotencyKey must be a nonempty string up to 255 characters' });
         return;
       }
 
@@ -434,8 +465,30 @@ export async function startAPIGateway(config: APIGatewayConfig): Promise<void> {
         return;
       }
 
+      if (
+        typeof name !== 'string' ||
+        name.length > 255 ||
+        typeof cronExpression !== 'string' ||
+        !Number.isInteger(priority) ||
+        priority < 1 ||
+        priority > 5 ||
+        !payload ||
+        typeof payload !== 'object' ||
+        Array.isArray(payload)
+      ) {
+        res.status(400).json({
+          error: 'Provide a valid name, cron expression, object payload, and priority 1–5',
+        });
+        return;
+      }
       const { CronExpressionParser } = await import('cron-parser');
-      const interval = CronExpressionParser.parse(cronExpression);
+      let interval;
+      try {
+        interval = CronExpressionParser.parse(cronExpression);
+      } catch {
+        res.status(400).json({ error: 'Invalid cron expression' });
+        return;
+      }
       const nextRun = interval.next().toDate();
 
       const result = await pgPool.query(
@@ -486,6 +539,19 @@ export async function startAPIGateway(config: APIGatewayConfig): Promise<void> {
     res.json({ status: 'ok', service: 'api-gateway', uptime: process.uptime() });
   });
 
+  app.use((err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    log.error({ err }, 'Request failed');
+    const status = err.status === 400 ? 400 : err.status === 413 ? 413 : 503;
+    res.status(status).json({
+      error:
+        status === 400
+          ? 'Invalid JSON request'
+          : status === 413
+            ? 'Request too large'
+            : 'Service temporarily unavailable; try again',
+    });
+  });
+
   app.listen(config.port, () => {
     log.info({ port: config.port }, 'API Gateway listening');
   });
@@ -520,7 +586,8 @@ const PORT = parseInt(process.env.PORT || '3000', 10);
 const KAFKA_BROKERS = (process.env.KAFKA_BROKERS || 'localhost:29092').split(',');
 const REDIS_HOST = process.env.REDIS_HOST || 'localhost';
 const REDIS_PORT = parseInt(process.env.REDIS_PORT || '6379', 10);
-const JWT_SECRET = process.env.JWT_SECRET || 'dev-secret';
+const JWT_SECRET = process.env.JWT_SECRET || '';
+if (JWT_SECRET.length < 32) throw new Error('JWT_SECRET must contain at least 32 characters');
 
 startAPIGateway({
   port: PORT,
