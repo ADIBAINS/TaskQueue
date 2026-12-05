@@ -145,8 +145,6 @@ one scheduler replica, and each notifier keeps its own WebSocket subscriptions.
 
 - [Architecture](docs/ARCHITECTURE.md) — components, data flow, state transitions, storage,
   retries, and failure handling
-- [Interview guide](docs/INTERVIEW_GUIDE.md) — project walkthrough, design decisions,
-  tradeoffs, limitations, and interview answers
 - [CLI guide](docs/CLI.md) — installation, profiles, authentication, every command, JSON
   output, and shell completion
 - [API reference](docs/API.md) — REST endpoints, payloads, authentication, WebSockets, and
@@ -232,10 +230,6 @@ Before production deployment:
 
 The deployment assets assume those platform-level dependencies already exist; they do not
 install production Kafka, Redis, PostgreSQL, ingress, or certificate management.
-
-## Maintenance review (2026-11-16)
-
-See [CHANGELOG](CHANGELOG.md) for fixes, verification, and remaining limitations.
 
 Webhook destinations require `WEBHOOK_ALLOWED_ORIGINS` containing exact trusted HTTPS
 origins. Redirects are rejected. Operators must only allow origins they control and enforce
