@@ -7,3 +7,8 @@ dist/
 .DS_Store
 coverage/
 .turbo/
+
+# Local documentation, diagrams, and generated walkthroughs
+*.md
+/docs/
+/output/
