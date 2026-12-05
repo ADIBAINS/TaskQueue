@@ -10,5 +10,6 @@ coverage/
 
 # Local documentation, diagrams, and generated walkthroughs
 *.md
+!/README.md
 /docs/
 /output/
