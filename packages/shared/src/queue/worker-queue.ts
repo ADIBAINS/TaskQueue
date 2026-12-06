@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import type { Redis } from 'ioredis';
 import type { Job, JobType } from '../types/index.js';
 
@@ -36,6 +37,66 @@ export class WorkerQueue {
       return null;
     }
     return JSON.parse(result[1]!) as Job;
+  }
+
+  private get processingKey(): string {
+    return `processing:${this.key}`;
+  }
+
+  async claim(): Promise<{ receipt: string; job: Job } | null> {
+    const receipt = (await this.redis.eval(
+      `
+      local raw = redis.call('LINDEX', KEYS[1], 0)
+      if not raw then return false end
+      local receipt = ARGV[1] .. raw
+      local now = redis.call('TIME')
+      redis.call('ZADD', KEYS[2], now[1] + 60, receipt)
+      redis.call('LPOP', KEYS[1])
+      return receipt
+      `,
+      2,
+      this.key,
+      this.processingKey,
+      randomUUID(),
+    )) as string | null;
+    return receipt ? { receipt, job: JSON.parse(receipt.slice(36)) } : null;
+  }
+
+  async renew(receipt: string): Promise<boolean> {
+    return (
+      (await this.redis.eval(
+        `
+      local now = redis.call('TIME')
+      local expires = redis.call('ZSCORE', KEYS[1], ARGV[1])
+      if not expires or tonumber(expires) <= tonumber(now[1]) then return 0 end
+      redis.call('ZADD', KEYS[1], 'XX', now[1] + 60, ARGV[1])
+      return 1
+      `,
+        1,
+        this.processingKey,
+        receipt,
+      )) === 1
+    );
+  }
+
+  async acknowledge(receipt: string): Promise<void> {
+    await this.redis.zrem(this.processingKey, receipt);
+  }
+
+  async recover(): Promise<void> {
+    await this.redis.eval(
+      `
+      local now = redis.call('TIME')
+      local receipts = redis.call('ZRANGEBYSCORE', KEYS[2], '-inf', now[1], 'LIMIT', 0, 100)
+      for _, receipt in ipairs(receipts) do
+        redis.call('RPUSH', KEYS[1], string.sub(receipt, 37))
+        redis.call('ZREM', KEYS[2], receipt)
+      end
+      `,
+      2,
+      this.key,
+      this.processingKey,
+    );
   }
 
   /**

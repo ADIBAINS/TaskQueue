@@ -1,13 +1,13 @@
+import { DispatchQueue } from './dispatch-queue.js';
 import type { Producer, Consumer } from 'kafkajs';
 import { CronExpressionParser } from 'cron-parser';
 import {
   createLogger,
+  rowToJob,
   createConsumer,
   getProducer,
   getRedisClient,
   publishMessage,
-  PriorityQueue,
-  DelayedQueue,
   WorkerQueue,
   KAFKA_TOPICS,
   createMetricsServer,
@@ -15,15 +15,7 @@ import {
   initTracing,
   shutdownTracing,
 } from '@taskqueue/shared';
-import type {
-  KafkaConfig,
-  RedisConfig,
-  Job,
-  EnqueuedJob,
-  JobType,
-  JobPriority,
-  CronJob,
-} from '@taskqueue/shared';
+import type { KafkaConfig, RedisConfig, Job, EnqueuedJob, JobType } from '@taskqueue/shared';
 
 const log = createLogger('scheduler');
 
@@ -68,16 +60,17 @@ function getRetryDelay(retryCount: number): number {
 export async function startScheduler(config: SchedulerConfig): Promise<void> {
   const producer = await getProducer(config.kafka);
   const redis = getRedisClient(config.redis);
-  const priorityQueue = new PriorityQueue();
+  const dispatchQueue = new DispatchQueue(redis);
   const queues = {
     email: new WorkerQueue(redis, 'email'),
     image: new WorkerQueue(redis, 'image'),
     data: new WorkerQueue(redis, 'data'),
   };
 
-  const delayedQueue = new DelayedQueue(redis, 'scheduler');
-
   let consumer: Consumer;
+  const pgPool = config.databaseUrl
+    ? new (await import('pg')).Pool({ connectionString: config.databaseUrl, max: 4 })
+    : undefined;
 
   // --- Kafka Consumer ---
   const handler = async ({
@@ -86,112 +79,31 @@ export async function startScheduler(config: SchedulerConfig): Promise<void> {
     topic: string;
     message: { key?: Buffer | null; value?: Buffer | null };
   }) => {
-    try {
-      const value = JSON.parse(message.value?.toString() ?? '{}');
-      const job = value as Job;
-
-      log.info(
-        { jobId: job.id, type: job.type, priority: job.priority },
-        'Received job for scheduling',
-      );
-
-      // Check if this is a delayed/scheduled job
-      if (job.scheduledAt) {
-        const executeAt = new Date(job.scheduledAt).getTime();
-        const enqueued: EnqueuedJob = {
-          job,
-          priority: job.priority,
-          enqueuedAt: Date.now(),
-        };
-        await delayedQueue.add(enqueued, executeAt);
-        await publishMessage(producer, KAFKA_TOPICS.JOB_STATE_CHANGE, job.id, {
-          jobId: job.id,
-          previousStatus: 'PENDING',
-          newStatus: 'SCHEDULED',
-          timestamp: new Date().toISOString(),
-          correlationId: job.correlationId,
-        });
-        log.info(
-          { jobId: job.id, executeAt: new Date(executeAt).toISOString() },
-          'Job added to delayed queue',
-        );
-        return;
-      }
-
-      // Standard job — add to priority queue immediately
-      priorityQueue.enqueue({
-        job,
-        priority: job.priority,
-        enqueuedAt: Date.now(),
-      });
-
+    const job: Job = JSON.parse(message.value?.toString() ?? '{}');
+    if (!job.id || job.dispatchId || !Object.hasOwn(queues, job.type)) return;
+    const due = job.scheduledAt ? Date.parse(job.scheduledAt) : undefined;
+    await dispatchQueue.add(job, due);
+    if (due === undefined) {
       await publishMessage(producer, KAFKA_TOPICS.JOB_SCHEDULED, job.id, {
         jobId: job.id,
         scheduledAt: new Date().toISOString(),
       });
-    } catch (err) {
-      log.error({ err }, 'Failed to process incoming job');
     }
   };
 
-  // Handle retries and cancellation from the state-change topic.
-  const stateChangeHandler = async ({
-    message,
-  }: {
-    topic: string;
-    message: { key?: Buffer | null; value?: Buffer | null };
-  }) => {
-    try {
-      const value = JSON.parse(message.value?.toString() ?? '{}');
-      const { jobId, newStatus, previousStatus } = value;
-
-      if (newStatus === 'CANCELLED') {
-        priorityQueue.remove(jobId);
-        await Promise.all([
-          delayedQueue.remove(jobId),
-          queues.email.remove(jobId),
-          queues.image.remove(jobId),
-          queues.data.remove(jobId),
-        ]);
-        log.info({ jobId }, 'Cancelled job removed from scheduler queues');
-        return;
+  const stateChangeHandler = async ({ message }: { message: { value?: Buffer | null } }) => {
+    const { jobId, newStatus, failedJob, dispatchJob } = JSON.parse(
+      message.value?.toString() ?? '{}',
+    );
+    if (dispatchJob) await dispatchQueue.add(dispatchJob);
+    if (newStatus === 'CANCELLED') {
+      await Promise.all(Object.values(queues).map((queue) => queue.remove(jobId)));
+    }
+    if (newStatus === 'FAILED') {
+      const cached = failedJob ?? JSON.parse((await redis.get(`job:state:${jobId}`)) ?? 'null');
+      if (cached && cached.retryCount < (cached.maxRetries ?? DEFAULT_MAX_RETRIES)) {
+        await dispatchQueue.add(cached, Date.now() + getRetryDelay(cached.retryCount));
       }
-
-      if (newStatus !== 'FAILED' || previousStatus !== 'RUNNING') return;
-
-      // Get the full job from Redis
-      const cachedJob = await redis.get(`job:state:${jobId}`);
-      if (!cachedJob) return;
-
-      const job: Job = JSON.parse(cachedJob);
-
-      if (job.retryCount < (job.maxRetries ?? DEFAULT_MAX_RETRIES)) {
-        const delay = getRetryDelay(job.retryCount);
-        const executeAt = Date.now() + delay;
-        const enqueued: EnqueuedJob = { job, priority: job.priority, enqueuedAt: Date.now() };
-
-        await delayedQueue.add(enqueued, executeAt);
-        log.info(
-          {
-            jobId,
-            retryCount: job.retryCount,
-            delay,
-            executeAt: new Date(executeAt).toISOString(),
-          },
-          'Job queued for retry with exponential backoff',
-        );
-      } else {
-        // Max retries exceeded — publish to DLQ flow
-        log.warn({ jobId, retryCount: job.retryCount }, 'Job exceeded max retries, routing to DLQ');
-
-        await publishMessage(producer, KAFKA_TOPICS.JOB_FAILED, jobId, {
-          jobId,
-          errorMessage: `Max retries (${job.maxRetries ?? DEFAULT_MAX_RETRIES}) exceeded`,
-          correlationId: job.correlationId,
-        });
-      }
-    } catch (err) {
-      log.error({ err }, 'Failed to process retry');
     }
   };
 
@@ -206,144 +118,130 @@ export async function startScheduler(config: SchedulerConfig): Promise<void> {
         await stateChangeHandler(payload);
       }
     },
+    true,
   );
 
-  // --- Delayed Queue Poller ---
-  const delayedPoller = setInterval(async () => {
-    try {
-      const readyJobs = await delayedQueue.pullReady();
-      if (readyJobs.length === 0) return;
-
-      for (const enqueued of readyJobs) {
-        priorityQueue.enqueue(enqueued);
-      }
-
-      log.info({ count: readyJobs.length }, 'Moved delayed jobs to active queue');
-    } catch (err) {
-      log.error({ err }, 'Delayed queue poller error');
-    }
-  }, DELAYED_CHECK_INTERVAL_MS);
-
-  // --- Priority Queue Drainer ---
+  let draining = false;
   const drainer = setInterval(async () => {
+    if (draining) return;
+    draining = true;
     try {
-      let drained = 0;
-
-      while (priorityQueue.size() > 0 && drained < DRAIN_BATCH_SIZE) {
-        const item = priorityQueue.dequeue();
-        if (!item) break;
-
-        const cached = await redis.get(`job:state:${item.job.id}`);
-        if (cached && (JSON.parse(cached) as Job).status === 'CANCELLED') {
+      await dispatchQueue.promote();
+      for (const raw of await dispatchQueue.ready(DRAIN_BATCH_SIZE)) {
+        const { job }: EnqueuedJob = JSON.parse(raw);
+        const key = `job:state:${job.id}`;
+        let cached = await redis.get(key);
+        if (!cached && pgPool) {
+          const { rows } = await pgPool.query('SELECT * FROM jobs WHERE id = $1', [job.id]);
+          if (rows[0]) {
+            await redis.set(key, JSON.stringify(rowToJob(rows[0])), 'NX');
+            cached = await redis.get(key);
+          }
+        }
+        if (!cached) continue;
+        const state: Job = JSON.parse(cached);
+        if (
+          ['CANCELLED', 'SUCCESS', 'DEAD'].includes(state.status) &&
+          (!job.dispatchId || job.dispatchId === state.dispatchId)
+        ) {
+          await dispatchQueue.remove(raw);
           continue;
         }
-
-        const workerQueue = queues[item.job.type];
-        if (workerQueue) {
-          await workerQueue.enqueue(item.job);
-
-          // Update metrics
-          await redis.incrby(`metrics:${item.job.type}:enqueued`, 1);
-
-          await publishMessage(producer, KAFKA_TOPICS.JOB_ASSIGNED, item.job.id, {
-            jobId: item.job.id,
-            workerType: item.job.type,
-            priority: item.priority,
-            assignedAt: new Date().toISOString(),
-          });
-          await publishMessage(producer, KAFKA_TOPICS.JOB_STATE_CHANGE, item.job.id, {
-            jobId: item.job.id,
-            previousStatus: item.job.scheduledAt ? 'SCHEDULED' : 'PENDING',
-            newStatus: 'QUEUED',
-            timestamp: new Date().toISOString(),
-            correlationId: item.job.correlationId,
-          });
-
-          drained++;
-        } else {
-          log.warn({ jobType: item.job.type, jobId: item.job.id }, 'Unknown job type, skipping');
+        if ((job.dispatchId ?? job.id) !== (state.dispatchId ?? state.id)) continue;
+        if ((job.retryCount ?? 0) < state.retryCount || state.status === 'RUNNING') {
+          await dispatchQueue.remove(raw);
+          continue;
         }
-      }
-
-      if (drained > 0) {
-        log.info({ drained, remaining: priorityQueue.size() }, 'Drained jobs to worker queues');
+        if ((job.retryCount ?? 0) !== state.retryCount) continue;
+        await publishMessage(producer, KAFKA_TOPICS.JOB_ASSIGNED, job.id, {
+          jobId: job.id,
+          workerType: job.type,
+          priority: job.priority,
+          assignedAt: new Date().toISOString(),
+        });
+        await publishMessage(producer, KAFKA_TOPICS.JOB_STATE_CHANGE, job.id, {
+          jobId: job.id,
+          previousStatus: state.status,
+          newStatus: 'QUEUED',
+          timestamp: new Date().toISOString(),
+          correlationId: job.correlationId,
+          dispatchId: job.dispatchId,
+          retryCount: job.retryCount,
+        });
+        await dispatchQueue.dispatch(raw, job);
       }
     } catch (err) {
-      log.error({ err }, 'Priority queue drainer error');
+      log.error({ err }, 'Queue dispatch failed');
+    } finally {
+      draining = false;
     }
   }, DRAIN_INTERVAL_MS);
 
   log.info({ service: 'scheduler' }, 'Scheduler running');
 
   const metricsServer = createMetricsServer(config.metricsPort, 'scheduler', async () =>
-    collectSchedulerMetrics(redis, priorityQueue, delayedQueue),
+    collectSchedulerMetrics(redis, dispatchQueue),
   );
   log.info({ metricsPort: config.metricsPort }, 'Scheduler metrics server started');
 
   // --- Cron Job Poller ---
   let cronPoller: NodeJS.Timeout | undefined;
-  if (config.databaseUrl) {
-    const { Pool } = await import('pg');
-    const pgPool = new Pool({ connectionString: config.databaseUrl, max: 1 });
-
+  if (pgPool) {
+    let polling = false;
     cronPoller = setInterval(async () => {
+      if (polling) return;
+      polling = true;
       try {
-        const result = await pgPool.query<Record<string, unknown>>(
-          'SELECT * FROM cron_jobs WHERE enabled = TRUE ORDER BY next_run ASC',
+        const { rows } = await pgPool.query(
+          `SELECT * FROM cron_jobs WHERE enabled
+           AND (next_run IS NULL OR next_run <= now()) ORDER BY next_run LIMIT 100`,
         );
-
-        for (const row of result.rows) {
-          const cron = row as unknown as {
-            id: string;
-            name: string;
-            cron_expression: string;
-            job_type: string;
-            payload: Record<string, unknown>;
-            priority: number;
-            next_run: string | null;
-          };
-          const interval = CronExpressionParser.parse(cron.cron_expression);
-          const nextRun = interval.next().toDate();
-          const now = new Date();
-
-          if (cron.next_run && new Date(cron.next_run) > now) continue;
-
-          const jobId = crypto.randomUUID();
-          await publishMessage(producer, KAFKA_TOPICS.JOB_SUBMITTED, jobId, {
-            id: jobId,
+        for (const cron of rows) {
+          const nextRun = CronExpressionParser.parse(cron.cron_expression).next().toDate();
+          const now = new Date().toISOString();
+          const job = {
+            id: crypto.randomUUID(),
             type: cron.job_type,
             priority: cron.priority,
             status: 'PENDING',
             payload: cron.payload,
-            idempotencyKey: null,
-            correlationId: crypto.randomUUID(),
             retryCount: 0,
             maxRetries: 3,
-            scheduledAt: null,
-            startedAt: null,
-            completedAt: null,
-            failedAt: null,
-            errorMessage: null,
-            workerId: null,
-            onSuccess: null,
-            onFailure: null,
-            webhookUrl: null,
-            createdAt: now.toISOString(),
-            updatedAt: now.toISOString(),
-          });
-
+            correlationId: crypto.randomUUID(),
+            createdAt: now,
+            updatedAt: now,
+          };
           await pgPool.query(
-            'UPDATE cron_jobs SET last_run = NOW(), next_run = $1, updated_at = NOW() WHERE id = $2',
-            [nextRun.toISOString(), cron.id],
-          );
-
-          log.info(
-            { cronName: cron.name, jobId, nextRun: nextRun.toISOString() },
-            'Cron job triggered',
+            `WITH claimed AS (
+               UPDATE cron_jobs SET last_run = now(), next_run = $1
+               WHERE id = $2 AND enabled AND next_run IS NOT DISTINCT FROM $3::timestamptz
+               RETURNING id
+             )
+             INSERT INTO submission_outbox (id, job) SELECT $4, $5 FROM claimed`,
+            [nextRun, cron.id, cron.next_run, job.id, JSON.stringify(job)],
           );
         }
+        const client = await pgPool.connect();
+        try {
+          await client.query('BEGIN');
+          const pending = await client.query(
+            'SELECT id, job FROM submission_outbox ORDER BY id LIMIT 50 FOR UPDATE SKIP LOCKED',
+          );
+          for (const { id, job } of pending.rows) {
+            await publishMessage(producer, KAFKA_TOPICS.JOB_SUBMITTED, id, job);
+            await client.query('DELETE FROM submission_outbox WHERE id = $1', [id]);
+          }
+          await client.query('COMMIT');
+        } catch (err) {
+          await client.query('ROLLBACK');
+          throw err;
+        } finally {
+          client.release();
+        }
       } catch (err) {
-        log.error({ err }, 'Cron poller error');
+        log.error({ err }, 'Cron or submission outbox polling failed');
+      } finally {
+        polling = false;
       }
     }, DELAYED_CHECK_INTERVAL_MS);
 
@@ -353,7 +251,6 @@ export async function startScheduler(config: SchedulerConfig): Promise<void> {
   // Graceful shutdown
   process.on('SIGTERM', async () => {
     log.info('Scheduler shutting down...');
-    clearInterval(delayedPoller);
     clearInterval(drainer);
     if (cronPoller) clearInterval(cronPoller);
     metricsServer.close();
@@ -363,8 +260,7 @@ export async function startScheduler(config: SchedulerConfig): Promise<void> {
 
 async function collectSchedulerMetrics(
   redis: ReturnType<typeof getRedisClient>,
-  priorityQueue: PriorityQueue,
-  delayedQueue: DelayedQueue,
+  dispatchQueue: DispatchQueue,
 ): Promise<string> {
   const types: JobType[] = ['email', 'image', 'data'];
   const metrics: Array<{
@@ -421,13 +317,13 @@ async function collectSchedulerMetrics(
       name: 'taskqueue_priority_queue_depth',
       help: 'Active priority queue depth',
       type: 'gauge',
-      value: priorityQueue.size(),
+      value: await dispatchQueue.size(),
     },
     {
       name: 'taskqueue_delayed_queue_depth',
       help: 'Delayed jobs waiting',
       type: 'gauge',
-      value: await delayedQueue.size(),
+      value: await dispatchQueue.delayedSize(),
     },
     {
       name: 'taskqueue_scheduler_uptime_seconds',

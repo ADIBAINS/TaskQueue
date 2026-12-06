@@ -19,6 +19,7 @@ export interface JobPayload {
 }
 
 export interface Job {
+  dispatchId?: string;
   id: string;
   type: JobType;
   priority: JobPriority;

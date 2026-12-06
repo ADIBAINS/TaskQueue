@@ -209,7 +209,9 @@ async function handleJob(args: ParsedArgs, runtime: RuntimeConfig): Promise<unkn
 
   const jobId = requirePositional(args, 2, 'job ID');
   if (action === 'get') {
-    return api.request<JSONObject>('GET', `/jobs/${encodeURIComponent(jobId)}`);
+    return api.request<JSONObject>('GET', `/jobs/${encodeURIComponent(jobId)}`, {
+      authenticated: true,
+    });
   }
   if (action === 'cancel' || action === 'retry') {
     return api.request<JSONObject>('POST', `/jobs/${encodeURIComponent(jobId)}/${action}`, {
@@ -230,6 +232,7 @@ async function watchJob(
   const current = await client(runtime).request<{ job: JSONObject }>(
     'GET',
     `/jobs/${encodeURIComponent(jobId)}`,
+    { authenticated: true },
   );
   if (['SUCCESS', 'FAILED', 'DEAD', 'CANCELLED'].includes(String(current.job.status))) {
     process.stdout.write(
@@ -244,11 +247,17 @@ async function watchJob(
     return current.job;
   }
 
+  const { ticket } = await client(runtime).request<{ ticket: string }>(
+    'POST',
+    `/jobs/${encodeURIComponent(jobId)}/watch-ticket`,
+    { authenticated: true },
+  );
+
   return new Promise((resolve, reject) => {
     const headers: Record<string, string> = {
       'x-client-id': `taskqueue-cli-${process.pid}`,
     };
-    if (runtime.token) headers.Authorization = `Bearer ${runtime.token}`;
+    headers.Authorization = `Bearer ${ticket}`;
     const socket = new WebSocket(runtime.wsUrl, { headers });
     let timer: NodeJS.Timeout | undefined;
 
@@ -264,13 +273,39 @@ async function watchJob(
     });
     socket.on('message', (raw) => {
       const message = JSON.parse(raw.toString()) as JSONObject;
-      if (message.type === 'subscribed') return;
+      if (message.type === 'subscribed') {
+        client(runtime)
+          .request<{ job: JSONObject }>('GET', `/jobs/${encodeURIComponent(jobId)}`, {
+            authenticated: true,
+          })
+          .then(({ job }) => {
+            if (
+              socket.readyState === WebSocket.OPEN &&
+              ['SUCCESS', 'FAILED', 'DEAD', 'CANCELLED'].includes(String(job.status))
+            ) {
+              if (timer) clearTimeout(timer);
+              const update = { type: 'job_update', jobId, newStatus: job.status };
+              process.stdout.write(`${JSON.stringify(update)}\n`);
+              resolve(update);
+              socket.close();
+            }
+          })
+          .catch((error) => {
+            reject(error);
+            socket.close();
+          });
+        return;
+      }
       process.stdout.write(`${JSON.stringify(message)}\n`);
       if (['SUCCESS', 'FAILED', 'DEAD', 'CANCELLED'].includes(String(message.newStatus))) {
         if (timer) clearTimeout(timer);
         socket.close();
         resolve(message);
       }
+    });
+    socket.on('close', () => {
+      if (timer) clearTimeout(timer);
+      reject(new Error('WebSocket closed before the job finished'));
     });
     socket.on('error', (error) => {
       if (timer) clearTimeout(timer);

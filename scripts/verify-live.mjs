@@ -42,7 +42,10 @@ async function until(check, description, timeout = 45000) {
 async function state(id, expected) {
   return until(
     async () => {
-      const response = await fetch(`${base}/jobs/${id}`, { signal: AbortSignal.timeout(5000) });
+      const response = await fetch(`${base}/jobs/${id}`, {
+        headers: { Authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(5000),
+      });
       if (response.status === 404) return false;
       assert.equal(response.status, 200);
       const { job } = await response.json();
@@ -54,7 +57,7 @@ async function state(id, expected) {
 async function submit(body) {
   return (await request('POST', '/jobs', body, 201)).job;
 }
-let ws;
+const sockets = [];
 let cronId;
 try {
   await request('GET', '/health', undefined, 200, false);
@@ -69,10 +72,6 @@ try {
     await request('POST', '/jobs', body, 400);
   await request('POST', '/cron', { name: run, cronExpression: 'invalid', jobType: 'data' }, 400);
   results.push('Health, authentication, job validation, cron validation');
-  ws = new WebSocket(process.env.TASKQUEUE_WS_URL || 'ws://localhost:3400');
-  await once(ws, 'open');
-  const events = [];
-  ws.on('message', (raw) => events.push(JSON.parse(raw.toString())));
   for (const [type, payload] of [
     ['email', { to: 'test@example.com', subject: run }],
     ['image', { url: 'https://example.com/test.png', format: 'webp' }],
@@ -82,33 +81,62 @@ try {
       type,
       payload,
       maxRetries: 5,
-      scheduledAt: new Date(Date.now() + 3000).toISOString(),
+      scheduledAt: new Date(Date.now() + 5000).toISOString(),
     });
-    ws.send(JSON.stringify({ type: 'subscribe', jobId: job.id }));
+    await state(job.id, ['SCHEDULED']);
+    const liveUrls = [
+      process.env.TASKQUEUE_WS_URL || 'ws://localhost:3400',
+      process.env.TASKQUEUE_WS_REPLICA_URL,
+    ].filter(Boolean);
+    const subscribers = await Promise.all(
+      liveUrls.map(async (url) => {
+        const { ticket } = await request('POST', `/jobs/${job.id}/watch-ticket`);
+        const ws = new WebSocket(url, { headers: { Authorization: `Bearer ${ticket}` } });
+        sockets.push(ws);
+        const events = [];
+        ws.on('message', (raw) => events.push(JSON.parse(raw.toString())));
+        await once(ws, 'open');
+        ws.send(JSON.stringify({ type: 'subscribe', jobId: job.id }));
+        return { ws, events };
+      }),
+    );
     await state(job.id, ['SUCCESS']);
     const durable = await pool.query('SELECT status FROM jobs WHERE id=$1', [job.id]);
     assert.equal(durable.rows[0].status, 'SUCCESS');
-    await until(
-      () => events.some((e) => e.jobId === job.id && e.newStatus === 'SUCCESS'),
-      'WebSocket completion',
-    );
+    for (const { ws, events } of subscribers) {
+      await until(
+        () => events.some((e) => e.jobId === job.id && e.newStatus === 'SUCCESS'),
+        'WebSocket completion',
+      );
+      ws.close();
+    }
   }
   results.push('Email, image, data execution; PostgreSQL persistence; WebSocket completion');
   const key = `${run}-dedup`;
-  const first = await submit({
-    type: 'data',
-    payload: { operation: 'cleanup' },
-    idempotencyKey: key,
-  });
-  const duplicate = await request('POST', '/jobs', {
-    type: 'data',
-    payload: { operation: 'cleanup' },
-    idempotencyKey: key,
-  });
+  const attempts = await Promise.all(
+    Array.from({ length: 5 }, async () => {
+      const response = await fetch(`${base}/jobs`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          type: 'data',
+          payload: { operation: 'cleanup' },
+          idempotencyKey: key,
+        }),
+        signal: AbortSignal.timeout(5000),
+      });
+      assert.ok([200, 201].includes(response.status));
+      return { status: response.status, ...(await response.json()) };
+    }),
+  );
+  const first = attempts.find((attempt) => attempt.status === 201).job;
+  const duplicate = attempts.find((attempt) => attempt.status === 200);
+  assert.equal(new Set(attempts.map((attempt) => attempt.job.id)).size, 1);
+  await request('GET', `/jobs/${first.id}`, undefined, 401, false);
   assert.equal(duplicate.job.id, first.id);
   assert.equal(duplicate.deduplicated, true);
   await state(first.id, ['SUCCESS']);
-  results.push('Sequential idempotency');
+  results.push('Concurrent idempotency and authenticated job status');
   const scheduled = await submit({
     type: 'data',
     payload: { operation: 'cleanup' },
@@ -143,12 +171,22 @@ try {
     'manual retry',
   );
   await state(failed.id, ['DEAD']);
-  const requeued = await request('POST', `/dlq/${dlq.id}/requeue`, {});
+  const requeues = await Promise.all(
+    Array.from({ length: 2 }, () =>
+      fetch(`${base}/dlq/${dlq.id}/requeue`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(5000),
+      }),
+    ),
+  );
+  assert.deepEqual(requeues.map((response) => response.status).sort(), [200, 404]);
+  const requeued = await requeues.find((response) => response.ok).json();
   assert.ok(requeued.newJobId);
   assert.notEqual(requeued.newJobId, failed.id);
-  await state(requeued.newJobId, ['DEAD']);
-  await request('POST', `/dlq/${dlq.id}/requeue`, {}, 404);
-  results.push('Failure, DLQ, manual retry, requeue and duplicate requeue rejection');
+  const requeuedDead = await state(requeued.newJobId, ['DEAD']);
+  assert.equal(requeuedDead.retryCount, 3);
+  results.push('Automatic and manual retries, DLQ, and concurrent requeue protection');
   const cron = await request(
     'POST',
     '/cron',
@@ -177,6 +215,6 @@ try {
   console.log(JSON.stringify({ passed: true, run, checks: results }, null, 2));
 } finally {
   if (cronId) await request('DELETE', `/cron/${cronId}`).catch(() => {});
-  ws?.close();
+  for (const ws of sockets) ws.close();
   await pool.end();
 }

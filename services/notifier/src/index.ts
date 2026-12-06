@@ -24,7 +24,8 @@ export interface NotifierConfig {
 
 interface ClientSubscription {
   ws: WebSocket;
-  jobIds: Set<string>;
+  allowedJobId: string;
+  subscribed: boolean;
 }
 
 /**
@@ -37,15 +38,38 @@ export async function startNotifier(config: NotifierConfig): Promise<void> {
 
   // WebSocket Server
   const server = createServer();
-  const wss = new WebSocketServer({ server, maxPayload: 16384 });
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 16384 });
+  const updates = redis.duplicate();
+  await updates.subscribe('notifier:updates');
+
+  server.on('upgrade', async (req, socket, head) => {
+    const reject = () => socket.end('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+    socket.on('error', (err) => log.debug({ err }, 'WebSocket upgrade failed'));
+    const ticket = req.headers.authorization?.match(/^Bearer ([a-f0-9-]{36})$/i)?.[1];
+    if (!ticket) {
+      reject();
+      return;
+    }
+    try {
+      const jobId = await redis.getdel(`watch:ticket:${ticket}`);
+      if (!jobId) {
+        reject();
+        return;
+      }
+      wss.handleUpgrade(req, socket, head, (ws) => connect(ws, jobId));
+    } catch {
+      reject();
+    }
+  });
 
   const clients = new Map<string, ClientSubscription>();
 
-  wss.on('connection', (ws, req) => {
+  function connect(ws: WebSocket, allowedJobId: string): void {
     const clientId = randomUUID();
     const subscription: ClientSubscription = {
       ws,
-      jobIds: new Set(),
+      allowedJobId,
+      subscribed: false,
     };
     clients.set(clientId, subscription);
 
@@ -54,18 +78,18 @@ export async function startNotifier(config: NotifierConfig): Promise<void> {
     ws.on('message', (raw) => {
       try {
         const msg = JSON.parse(raw.toString());
-        if (
-          msg.type === 'subscribe' &&
-          typeof msg.jobId === 'string' &&
-          msg.jobId.length <= 100 &&
-          subscription.jobIds.size < 1000
-        ) {
-          subscription.jobIds.add(msg.jobId);
-          log.info({ clientId, jobId: msg.jobId }, 'Client subscribed to job');
-          ws.send(JSON.stringify({ type: 'subscribed', jobId: msg.jobId }));
-        } else if (msg.type === 'unsubscribe' && msg.jobId) {
-          subscription.jobIds.delete(msg.jobId);
-          ws.send(JSON.stringify({ type: 'unsubscribed', jobId: msg.jobId }));
+        if (msg.jobId !== allowedJobId) {
+          ws.send(JSON.stringify({ type: 'error', message: 'Subscription is not authorized' }));
+          return;
+        }
+        if (msg.type === 'subscribe' || msg.type === 'unsubscribe') {
+          subscription.subscribed = msg.type === 'subscribe';
+          ws.send(
+            JSON.stringify({
+              type: subscription.subscribed ? 'subscribed' : 'unsubscribed',
+              jobId: allowedJobId,
+            }),
+          );
         }
       } catch {
         ws.send(JSON.stringify({ type: 'error', message: 'Invalid message format' }));
@@ -80,6 +104,15 @@ export async function startNotifier(config: NotifierConfig): Promise<void> {
     ws.on('error', (err) => {
       log.error({ err, clientId }, 'WebSocket error');
     });
+  }
+
+  updates.on('message', (_channel, raw) => {
+    const { jobId } = JSON.parse(raw);
+    for (const sub of clients.values()) {
+      if (sub.subscribed && sub.allowedJobId === jobId && sub.ws.readyState === WS_OPEN) {
+        sub.ws.send(raw);
+      }
+    }
   });
 
   server.listen(config.port, () => {
@@ -94,7 +127,7 @@ export async function startNotifier(config: NotifierConfig): Promise<void> {
     async ({ message }) => {
       try {
         const value = JSON.parse(message.value?.toString() ?? '{}');
-        const { jobId, newStatus, previousStatus, correlationId, onSuccess } = value;
+        const { jobId, newStatus, previousStatus, correlationId } = value;
 
         const notification = {
           type: 'job_update',
@@ -104,18 +137,7 @@ export async function startNotifier(config: NotifierConfig): Promise<void> {
           timestamp: new Date().toISOString(),
         };
 
-        // Push to all subscribed WebSocket clients
-        let notifiedCount = 0;
-        for (const [, sub] of clients) {
-          if (sub.jobIds.has(jobId) && sub.ws.readyState === WS_OPEN) {
-            sub.ws.send(JSON.stringify(notification));
-            notifiedCount++;
-          }
-        }
-
-        if (notifiedCount > 0) {
-          log.info({ jobId, newStatus, notifiedCount }, 'Pushed notification to clients');
-        }
+        await redis.publish('notifier:updates', JSON.stringify(notification));
 
         // Handle webhooks on job completion or failure
         if (newStatus === 'SUCCESS' || newStatus === 'FAILED' || newStatus === 'DEAD') {
@@ -125,7 +147,11 @@ export async function startNotifier(config: NotifierConfig): Promise<void> {
             if (cachedJob) {
               const job = JSON.parse(cachedJob);
               if (job.webhookUrl) {
-                await sendWebhook(job.webhookUrl, value);
+                await sendWebhook(job.webhookUrl, {
+                  ...notification,
+                  correlationId,
+                  errorMessage: value.errorMessage,
+                });
               }
             }
           });
@@ -171,11 +197,11 @@ async function sendWebhook(url: string, payload: Record<string, unknown>): Promi
     });
 
     if (response.ok) {
-      log.info({ url, status: response.status }, 'Webhook delivered');
+      log.info({ origin: target.origin, status: response.status }, 'Webhook delivered');
     } else {
-      log.warn({ url, status: response.status }, 'Webhook delivery failed');
+      log.warn({ origin: target.origin, status: response.status }, 'Webhook delivery failed');
     }
-  } catch (err) {
-    log.error({ err, url }, 'Webhook delivery error');
+  } catch {
+    log.error('Webhook delivery error');
   }
 }

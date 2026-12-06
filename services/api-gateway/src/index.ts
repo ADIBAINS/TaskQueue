@@ -3,10 +3,12 @@ import helmet from 'helmet';
 import cors from 'cors';
 import rateLimit from 'express-rate-limit';
 import type { Producer } from 'kafkajs';
-import { v4 as uuidv4 } from 'uuid';
+import { v4 as uuidv4, v5 as uuidv5 } from 'uuid';
 import type { Pool } from 'pg';
 import {
   createLogger,
+  rowToJob,
+  WorkerQueue,
   getProducer,
   getRedisClient,
   publishMessage,
@@ -18,6 +20,7 @@ import type {
   KafkaConfig,
   RedisConfig,
   PendingJob,
+  Job,
   JobType,
   JobPriority,
   QueueStats,
@@ -41,6 +44,7 @@ export interface APIGatewayConfig {
  */
 export async function startAPIGateway(config: APIGatewayConfig): Promise<void> {
   const app = express();
+  if (process.env.TRUST_PROXY_HOPS === '1') app.set('trust proxy', 1);
   // Express 4 does not forward rejected async handlers to error middleware.
   for (const method of ['get', 'post', 'delete'] as const) {
     const register = app[method].bind(app) as Function;
@@ -141,13 +145,24 @@ export async function startAPIGateway(config: APIGatewayConfig): Promise<void> {
         return;
       }
 
-      if (idempotencyKey) {
-        const existing = await redis.get(`idempotency:${idempotencyKey}`);
-        if (existing) {
-          const existingJob = JSON.parse(existing);
-          res.status(200).json({ job: existingJob, deduplicated: true });
+      for (const chain of [onSuccess, onFailure]) {
+        if (
+          chain != null &&
+          (!['email', 'image', 'data'].includes(chain.nextJobType) ||
+            !Number.isInteger(chain.priority) ||
+            chain.priority < 1 ||
+            chain.priority > 5 ||
+            !chain.payload ||
+            typeof chain.payload !== 'object' ||
+            Array.isArray(chain.payload))
+        ) {
+          res.status(400).json({ error: 'Invalid chained job' });
           return;
         }
+      }
+      if (webhookUrl != null && (typeof webhookUrl !== 'string' || webhookUrl.length > 2048)) {
+        res.status(400).json({ error: 'Invalid webhook URL' });
+        return;
       }
 
       const job: PendingJob = {
@@ -163,21 +178,36 @@ export async function startAPIGateway(config: APIGatewayConfig): Promise<void> {
         webhookUrl: webhookUrl || null,
       };
 
-      await publishMessage(producer, KAFKA_TOPICS.JOB_SUBMITTED, job.id, {
+      const submission = {
         ...job,
         status: 'PENDING',
         correlationId: uuidv4(),
         retryCount: 0,
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
-      });
-
-      if (idempotencyKey) {
-        await redis.set(`idempotency:${idempotencyKey}`, JSON.stringify(job), 'EX', 86400);
+      };
+      if (!idempotencyKey) {
+        await publishMessage(producer, KAFKA_TOPICS.JOB_SUBMITTED, job.id, submission);
+        res.status(201).json({ job });
+        return;
       }
 
-      log.info({ jobId: job.id, type: job.type }, 'Job submitted');
-      res.status(201).json({ job });
+      const key = `idempotency:${idempotencyKey}`;
+      const durable = await pgPool?.query('SELECT * FROM jobs WHERE idempotency_key = $1', [
+        idempotencyKey,
+      ]);
+      if (durable?.rows[0]) {
+        res.status(200).json({ job: rowToJob(durable.rows[0]), deduplicated: true });
+        return;
+      }
+      const won = await redis.set(key, JSON.stringify(submission), 'NX');
+      const reserved = won ? submission : JSON.parse((await redis.get(key))!);
+      // Legacy entries were written only after a successful Kafka publish.
+      if (reserved.correlationId && !(await redis.exists(`idempotency:sent:${reserved.id}`))) {
+        await publishMessage(producer, KAFKA_TOPICS.JOB_SUBMITTED, reserved.id, reserved);
+        await redis.set(`idempotency:sent:${reserved.id}`, '1');
+      }
+      res.status(won ? 201 : 200).json({ job: reserved, ...(!won && { deduplicated: true }) });
     } catch (err) {
       log.error({ err }, 'Failed to submit job');
       res.status(500).json({ error: 'Failed to submit job' });
@@ -250,13 +280,64 @@ export async function startAPIGateway(config: APIGatewayConfig): Promise<void> {
   /**
    * GET /jobs/:id - Get job status
    */
-  app.get('/jobs/:id', async (req, res) => {
-    const cached = await redis.get(`job:state:${req.params.id}`);
+  async function findJob(id: string): Promise<Job | null> {
+    if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id)) return null;
+    const [cached, cancelled] = await redis.mget(`job:state:${id}`, `job:cancelled:${id}`);
     if (cached) {
-      res.json({ job: JSON.parse(cached) });
+      const job: Job = JSON.parse(cached);
+      return cancelled ? { ...job, status: 'CANCELLED' } : job;
+    }
+    const result = await pgPool?.query('SELECT * FROM jobs WHERE id = $1', [id]);
+    return result?.rows[0] ? rowToJob(result.rows[0]) : null;
+  }
+
+  app.get('/jobs/:id', authenticate(config.jwtSecret), async (req, res) => {
+    const job = await findJob(req.params.id as string);
+    if (!job) {
+      res.status(404).json({ error: 'Job not found' });
       return;
     }
-    res.status(404).json({ error: 'Job not found' });
+    const {
+      id,
+      type,
+      status,
+      priority,
+      retryCount,
+      maxRetries,
+      scheduledAt,
+      startedAt,
+      completedAt,
+      failedAt,
+      createdAt,
+      updatedAt,
+    } = job;
+    res.json({
+      job: {
+        id,
+        type,
+        status,
+        priority,
+        retryCount,
+        maxRetries,
+        scheduledAt,
+        startedAt,
+        completedAt,
+        failedAt,
+        createdAt,
+        updatedAt,
+      },
+    });
+  });
+
+  app.post('/jobs/:id/watch-ticket', authenticate(config.jwtSecret), async (req, res) => {
+    const job = await findJob(req.params.id as string);
+    if (!job) {
+      res.status(404).json({ error: 'Job not found' });
+      return;
+    }
+    const ticket = uuidv4();
+    await redis.set(`watch:ticket:${ticket}`, job.id, 'EX', 30);
+    res.json({ ticket });
   });
 
   /**
@@ -264,31 +345,38 @@ export async function startAPIGateway(config: APIGatewayConfig): Promise<void> {
    */
   app.post('/jobs/:id/cancel', authenticate(config.jwtSecret), async (req, res) => {
     const jobId = req.params['id'] as string;
-    const cached = await redis.get(`job:state:${jobId}`);
-    if (!cached) {
+    const initial = await findJob(jobId);
+    if (!initial) {
       res.status(404).json({ error: 'Job not found' });
       return;
     }
-
-    const job = JSON.parse(cached);
-    if (!['PENDING', 'SCHEDULED', 'QUEUED'].includes(job.status)) {
-      res.status(409).json({ error: `Job in ${job.status} state cannot be cancelled` });
+    const queue = new WorkerQueue(redis, initial.type);
+    const owner = uuidv4();
+    if (!(await queue.acquireLock(jobId, owner, 60))) {
+      res.status(409).json({ error: 'Job execution has already started' });
       return;
     }
-
-    const previousStatus = job.status;
-    job.status = 'CANCELLED';
-    job.updatedAt = new Date().toISOString();
-    await redis.set(`job:state:${jobId}`, JSON.stringify(job), 'EX', 3600);
-
-    await publishMessage(producer, KAFKA_TOPICS.JOB_STATE_CHANGE, jobId, {
-      jobId,
-      previousStatus,
-      newStatus: 'CANCELLED',
-      timestamp: new Date().toISOString(),
-      correlationId: job.correlationId,
-    });
-    res.json({ jobId, status: 'CANCELLED' });
+    try {
+      const job = await findJob(jobId);
+      if (!job || !['PENDING', 'SCHEDULED', 'QUEUED'].includes(job.status)) {
+        res
+          .status(409)
+          .json({ error: `Job in ${job?.status ?? 'unknown'} state cannot be cancelled` });
+        return;
+      }
+      await publishMessage(producer, KAFKA_TOPICS.JOB_STATE_CHANGE, jobId, {
+        jobId,
+        previousStatus: job.status,
+        newStatus: 'CANCELLED',
+        dispatchId: job.dispatchId,
+        timestamp: new Date().toISOString(),
+        correlationId: job.correlationId,
+      });
+      await redis.set(`job:cancelled:${jobId}`, '1', 'EX', 86400);
+      res.json({ jobId, status: 'CANCELLED' });
+    } finally {
+      await queue.releaseLock(jobId, owner);
+    }
   });
 
   /**
@@ -296,13 +384,12 @@ export async function startAPIGateway(config: APIGatewayConfig): Promise<void> {
    */
   app.post('/jobs/:id/retry', authenticate(config.jwtSecret), async (req, res) => {
     const jobId = req.params['id'] as string;
-    const cached = await redis.get(`job:state:${jobId}`);
-    if (!cached) {
+    const job = await findJob(jobId);
+    if (!job) {
       res.status(404).json({ error: 'Job not found' });
       return;
     }
 
-    const job = JSON.parse(cached);
     if (job.status !== 'FAILED' && job.status !== 'DEAD') {
       res.status(400).json({ error: 'Only failed or dead jobs can be retried' });
       return;
@@ -311,6 +398,9 @@ export async function startAPIGateway(config: APIGatewayConfig): Promise<void> {
     await publishMessage(producer, KAFKA_TOPICS.JOB_SUBMITTED, jobId, {
       ...job,
       status: 'PENDING',
+      dispatchId: uuidv5(`${job.dispatchId ?? job.id}:manual:${job.retryCount}`, uuidv5.URL),
+      previousDispatchId: job.dispatchId ?? job.id,
+      scheduledAt: null,
       retryCount: 0,
     });
 
@@ -384,41 +474,25 @@ export async function startAPIGateway(config: APIGatewayConfig): Promise<void> {
     try {
       const entryId = req.params['id'] as string;
 
-      const entry = await pgPool.query<Record<string, unknown>>(
-        'SELECT * FROM dlq WHERE id = $1 AND requeued = FALSE',
-        [entryId],
+      const id = uuidv4();
+      const result = await pgPool.query(
+        `WITH claimed AS (
+           UPDATE dlq SET requeued = TRUE WHERE id = $1 AND NOT requeued
+           RETURNING job_type, payload
+         )
+         INSERT INTO submission_outbox (id, job)
+         SELECT $2, jsonb_build_object(
+           'id', $2::uuid, 'type', job_type, 'payload', payload, 'priority', 3,
+           'maxRetries', 3, 'retryCount', 0, 'status', 'PENDING',
+           'correlationId', $3::uuid, 'createdAt', now(), 'updatedAt', now()
+         ) FROM claimed`,
+        [entryId, id, uuidv4()],
       );
-      if (entry.rows.length === 0) {
+      if (!result.rowCount) {
         res.status(404).json({ error: 'DLQ entry not found or already requeued' });
         return;
       }
-
-      const dlqEntry = entry.rows[0]!;
-      await pgPool.query('UPDATE dlq SET requeued = TRUE WHERE id = $1', [entryId]);
-
-      const job: PendingJob = {
-        id: uuidv4(),
-        type: dlqEntry.job_type as string as JobType,
-        priority: 3,
-        payload: dlqEntry.payload as Record<string, unknown>,
-        idempotencyKey: null,
-        maxRetries: 3,
-        scheduledAt: null,
-        onSuccess: null,
-        onFailure: null,
-        webhookUrl: null,
-      };
-
-      await publishMessage(producer, KAFKA_TOPICS.JOB_SUBMITTED, job.id, {
-        ...job,
-        status: 'PENDING',
-        correlationId: uuidv4(),
-        retryCount: 0,
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-      });
-
-      res.json({ requeued: true, newJobId: job.id });
+      res.json({ requeued: true, newJobId: id });
     } catch (err) {
       log.error({ err }, 'Failed to requeue DLQ entry');
       res.status(500).json({ error: 'Failed to requeue' });

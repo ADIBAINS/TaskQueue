@@ -1,4 +1,5 @@
-import type { Producer } from 'kafkajs';
+import { randomUUID } from 'node:crypto';
+import type { PoolClient } from 'pg';
 import {
   createLogger,
   createConsumer,
@@ -12,7 +13,15 @@ import {
   shutdownTracing,
 } from '@taskqueue/shared';
 import type { KafkaConfig, RedisConfig, Job } from '@taskqueue/shared';
-import { initDB, createJob, updateJobStatus, getJob, resetJobForRetry } from './db.js';
+import {
+  initDB,
+  createJob,
+  updateJobStatus,
+  getJob,
+  resetJobForRetry,
+  getPool,
+  addToDLQ,
+} from './db.js';
 import { RedisStateStore } from './redis-state.js';
 
 const log = createLogger('state-manager');
@@ -48,25 +57,53 @@ export async function startStateManager(config: StateManagerConfig): Promise<voi
       KAFKA_TOPICS.JOB_FAILED,
       KAFKA_TOPICS.JOB_STATE_CHANGE,
     ],
-    async ({ topic, message }) => {
+    async ({ topic, partition, message }) => {
       const value = JSON.parse(message.value?.toString() ?? '{}');
-      const correlationId = value.correlationId as string;
-      const logCtx = log.child({ correlationId, topic });
-
+      const key = [topic, partition, message.offset];
+      const client = await getPool().connect();
+      let effect: StateEffect;
       try {
-        if (topic === KAFKA_TOPICS.JOB_SUBMITTED) {
-          await handleJobSubmitted(value, stateStore, producer, logCtx);
-        } else if (topic === KAFKA_TOPICS.JOB_COMPLETED) {
-          await handleJobCompleted(value, stateStore, producer, logCtx);
-        } else if (topic === KAFKA_TOPICS.JOB_FAILED) {
-          await handleJobFailed(value, stateStore, producer, logCtx);
-        } else if (topic === KAFKA_TOPICS.JOB_STATE_CHANGE) {
-          await handleStateChange(value, stateStore, logCtx);
+        await client.query('BEGIN');
+        const replay = await client.query<{ effect: StateEffect }>(
+          `SELECT effect FROM state_manager_events
+           WHERE topic = $1 AND partition = $2 AND kafka_offset = $3`,
+          key,
+        );
+        if (replay.rows[0]) {
+          effect = replay.rows[0].effect;
+        } else {
+          effect = await applyEvent(client, topic, value);
+          await client.query('INSERT INTO state_manager_events VALUES ($1, $2, $3, $4)', [
+            ...key,
+            JSON.stringify(effect),
+          ]);
         }
+        await client.query('COMMIT');
       } catch (err) {
-        logCtx.error({ err }, 'Failed to process message');
+        await client.query('ROLLBACK');
+        throw err;
+      } finally {
+        client.release();
+      }
+      if (effect.job) {
+        const stateClient = await getPool().connect();
+        try {
+          await stateClient.query('BEGIN');
+          const latest = await getJob(effect.job.id, stateClient);
+          if (latest) await stateStore.setJobState(latest.id, latest);
+          await stateClient.query('COMMIT');
+        } catch (err) {
+          await stateClient.query('ROLLBACK');
+          throw err;
+        } finally {
+          stateClient.release();
+        }
+      }
+      if (effect.event && effect.job) {
+        await publishMessage(producer, KAFKA_TOPICS.JOB_STATE_CHANGE, effect.job.id, effect.event);
       }
     },
+    true,
   );
 
   log.info({ service: 'state-manager' }, 'State Manager running');
@@ -77,153 +114,120 @@ export async function startStateManager(config: StateManagerConfig): Promise<voi
   log.info({ metricsPort: config.metricsPort }, 'State Manager metrics server started');
 }
 
-async function handleJobSubmitted(
-  value: Record<string, unknown>,
-  stateStore: RedisStateStore,
-  producer: Producer,
-  logCtx: Logger,
-): Promise<void> {
-  const existing = await getJob(value.id as string);
-  if (existing && existing.status !== 'FAILED' && existing.status !== 'DEAD') {
-    logCtx.info(
-      { jobId: existing.id, status: existing.status },
-      'Duplicate job submission ignored',
-    );
-    return;
-  }
-
-  const job = existing
-    ? ((await resetJobForRetry(existing.id)) ?? existing)
-    : await createJob(value as Parameters<typeof createJob>[0]);
-
-  await stateStore.setJobState(job.id, {
-    ...job,
-    webhookUrl: (value.webhookUrl as string) || null,
-    onSuccess: (value.onSuccess as Job['onSuccess']) || null,
-    onFailure: (value.onFailure as Job['onFailure']) || null,
-  } as Job);
-
-  logCtx.info({ jobId: job.id, type: job.type }, 'Job created in DB');
-
-  await publishMessage(producer, KAFKA_TOPICS.JOB_STATE_CHANGE, job.id, {
-    jobId: job.id,
-    previousStatus: null,
-    newStatus: job.status,
-    timestamp: new Date().toISOString(),
-    correlationId: job.correlationId,
-  });
+interface StateEffect {
+  job?: Job;
+  event?: Record<string, unknown>;
 }
 
-async function handleStateChange(
+async function applyEvent(
+  client: PoolClient,
+  topic: string,
   value: Record<string, unknown>,
-  stateStore: RedisStateStore,
-  logCtx: Logger,
-): Promise<void> {
-  const jobId = value.jobId as string;
-  const newStatus = value.newStatus as Job['status'];
+): Promise<StateEffect> {
+  const submitted = topic === KAFKA_TOPICS.JOB_SUBMITTED;
+  const id = (submitted ? value.id : value.jobId) as string;
+  if (!id) return {};
+  if (
+    topic === KAFKA_TOPICS.JOB_STATE_CHANGE &&
+    !['SCHEDULED', 'QUEUED', 'RUNNING', 'CANCELLED'].includes(String(value.newStatus))
+  )
+    return {};
 
-  if (!['SCHEDULED', 'QUEUED', 'RUNNING', 'CANCELLED'].includes(newStatus)) {
-    return;
+  const existing = await getJob(id, client);
+  let job: Job | null;
+  if (submitted) {
+    if (!existing) {
+      const submittedJob = value as unknown as Job;
+      job = await createJob(client, {
+        ...submittedJob,
+        status: submittedJob.scheduledAt ? 'SCHEDULED' : 'PENDING',
+      });
+    } else if (
+      typeof value.dispatchId === 'string' &&
+      value.dispatchId !== existing.dispatchId &&
+      value.previousDispatchId === (existing.dispatchId ?? id) &&
+      ['FAILED', 'DEAD'].includes(existing.status)
+    ) {
+      job = await resetJobForRetry(client, id, value.dispatchId);
+    } else {
+      return {};
+    }
+    if (!job) return {};
+    return {
+      job,
+      event: {
+        jobId: job.id,
+        previousStatus: null,
+        newStatus: job.status,
+        timestamp: job.updatedAt,
+        correlationId: job.correlationId,
+        dispatchId: job.dispatchId,
+        ...(job.dispatchId ? { dispatchJob: job } : {}),
+      },
+    };
   }
 
-  const metadata: Record<string, unknown> = {};
-  if (value.workerId) {
-    metadata.workerId = value.workerId;
+  if (!existing) {
+    // The scheduler can publish SCHEDULED before submission is persisted.
+    // Dispatch checks for a persisted job, and its QUEUED event advances the state.
+    return {};
+  }
+  if (
+    (value.dispatchId ?? id) !== (existing.dispatchId ?? id) ||
+    (value.retryCount !== undefined && value.retryCount !== existing.retryCount)
+  )
+    return {};
+
+  if (topic === KAFKA_TOPICS.JOB_STATE_CHANGE) {
+    job = await updateJobStatus(client, id, value.newStatus as Job['status'], {
+      workerId: value.workerId,
+    });
+    return job ? { job } : {};
   }
 
-  let job = await updateJobStatus(jobId, newStatus, metadata);
-  for (let attempt = 0; !job && attempt < 10; attempt++) {
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    job = await updateJobStatus(jobId, newStatus, metadata);
+  if (['SUCCESS', 'DEAD', 'CANCELLED'].includes(existing.status)) return {};
+  const errorMessage = String(value.errorMessage ?? 'Unknown error');
+  const status =
+    topic === KAFKA_TOPICS.JOB_COMPLETED
+      ? 'SUCCESS'
+      : existing.retryCount + 1 >= existing.maxRetries
+        ? 'DEAD'
+        : 'FAILED';
+  if (existing.status === status && value.retryCount === undefined) return {};
+  job = await updateJobStatus(client, id, status, { errorMessage }, value.retryCount !== undefined);
+  if (!job || job.status !== status) return {};
+  if (status === 'DEAD') {
+    await addToDLQ(client, id, job.type, job.payload, errorMessage, job.retryCount);
   }
-
-  if (!job) {
-    logCtx.warn({ jobId, newStatus }, 'Job not found for state transition');
-    return;
+  const chain = status === 'SUCCESS' ? job.onSuccess : job.onFailure;
+  if (chain) {
+    const id = randomUUID();
+    await client.query('INSERT INTO submission_outbox (id, job) VALUES ($1, $2)', [
+      id,
+      JSON.stringify({
+        id,
+        type: chain.nextJobType,
+        payload: chain.payload,
+        priority: chain.priority,
+        status: 'PENDING',
+        retryCount: 0,
+        maxRetries: 3,
+        correlationId: job.correlationId,
+      }),
+    ]);
   }
-
-  await stateStore.updateJobFull(jobId, {
-    status: job.status,
-    workerId: job.workerId,
-    startedAt: job.startedAt,
-  });
-}
-
-async function handleJobCompleted(
-  value: Record<string, unknown>,
-  stateStore: RedisStateStore,
-  producer: Producer,
-  logCtx: Logger,
-): Promise<void> {
-  const jobId = value.jobId as string;
-  const job = await updateJobStatus(jobId, 'SUCCESS', value.metadata as Record<string, unknown>);
-  if (!job || job.status !== 'SUCCESS') {
-    logCtx.warn({ jobId }, 'Job unavailable for completion');
-    return;
-  }
-
-  await stateStore.updateJobFull(jobId, {
-    status: 'SUCCESS',
-    completedAt: job.completedAt,
-  });
-
-  await publishMessage(producer, KAFKA_TOPICS.JOB_STATE_CHANGE, jobId, {
-    jobId,
-    previousStatus: 'RUNNING',
-    newStatus: 'SUCCESS',
-    timestamp: new Date().toISOString(),
-    correlationId: job.correlationId,
-    onSuccess: job.onSuccess,
-  });
-
-  logCtx.info({ jobId }, 'Job marked as completed');
-}
-
-async function handleJobFailed(
-  value: Record<string, unknown>,
-  stateStore: RedisStateStore,
-  producer: Producer,
-  logCtx: Logger,
-): Promise<void> {
-  const jobId = value.jobId as string;
-  const errorMessage = value.errorMessage as string;
-  const existingJob = await getJob(jobId);
-
-  if (!existingJob) {
-    logCtx.warn({ jobId }, 'Job not found for failure');
-    return;
-  }
-
-  if (['SUCCESS', 'DEAD', 'CANCELLED'].includes(existingJob.status)) return;
-
-  const isDead = existingJob.retryCount + 1 >= existingJob.maxRetries;
-  const newStatus = isDead ? 'DEAD' : 'FAILED';
-
-  const job = await updateJobStatus(jobId, newStatus, { errorMessage });
-  if (!job) return;
-
-  if (isDead) {
-    const { addToDLQ } = await import('./db.js');
-    await addToDLQ(jobId, job.type, job.payload, errorMessage, job.retryCount);
-    logCtx.warn({ jobId, type: job.type }, 'Job moved to DLQ');
-  }
-
-  await stateStore.updateJobFull(jobId, {
-    status: newStatus,
-    retryCount: job.retryCount,
-    failedAt: job.failedAt,
-    errorMessage,
-  });
-
-  await publishMessage(producer, KAFKA_TOPICS.JOB_STATE_CHANGE, jobId, {
-    jobId,
-    previousStatus: 'RUNNING',
-    newStatus,
-    timestamp: new Date().toISOString(),
-    correlationId: job.correlationId,
-    errorMessage,
-    onFailure: job.onFailure,
-  });
+  return {
+    job,
+    event: {
+      jobId: id,
+      previousStatus: existing.status,
+      newStatus: status,
+      timestamp: job.updatedAt,
+      correlationId: job.correlationId,
+      ...(status !== 'SUCCESS' ? { errorMessage } : {}),
+      ...(status === 'FAILED' ? { failedJob: job } : {}),
+    },
+  };
 }
 
 async function collectStateManagerMetrics(

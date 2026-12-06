@@ -22,8 +22,6 @@ spec:
           envFrom:
             - configMapRef:
                 name: taskqueue-config
-            - secretRef:
-                name: taskqueue-secrets
           env:
             - name: SERVICE_NAME
               value: worker-image

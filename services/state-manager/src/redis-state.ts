@@ -16,7 +16,11 @@ export class RedisStateStore {
    */
   async setJobState(jobId: string, job: Job): Promise<void> {
     const key = `${JOB_STATE_PREFIX}${jobId}`;
-    await this.redis.set(key, JSON.stringify(job), 'EX', JOB_TTL);
+    if (['SUCCESS', 'DEAD', 'CANCELLED'].includes(job.status)) {
+      await this.redis.set(key, JSON.stringify(job), 'EX', JOB_TTL);
+    } else {
+      await this.redis.set(key, JSON.stringify(job));
+    }
   }
 
   /**

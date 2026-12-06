@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import { v4 as uuidv4 } from 'uuid';
 import { createLogger } from '../logger/index.js';
 import { getProducer, publishMessage, KAFKA_TOPICS } from '../kafka/index.js';
@@ -5,7 +6,7 @@ import type { KafkaConfig } from '../kafka/index.js';
 import { getRedisClient, heartbeat } from '../redis/index.js';
 import type { RedisConfig } from '../redis/index.js';
 import { WorkerQueue } from './worker-queue.js';
-import type { Job, JobType, JobChaining } from '../types/index.js';
+import type { Job, JobType } from '../types/index.js';
 import type { Producer } from 'kafkajs';
 import { createMetricsServer, formatMetrics } from '../metrics-server.js';
 import { initTracing, shutdownTracing } from '../tracing.js';
@@ -86,7 +87,7 @@ function startHeartbeat(
 }
 
 /**
- * Process a single job through its lifecycle: lock, mark RUNNING, execute, mark SUCCESS/FAILED.
+ * Execute a claimed job and publish the outcome before acknowledging its lease.
  */
 async function processJob(
   job: Job,
@@ -97,163 +98,99 @@ async function processJob(
   execute: (
     job: Job,
   ) => Promise<{ success: boolean; result?: Record<string, unknown>; error?: string }>,
+  renew: () => Promise<boolean>,
 ): Promise<void> {
   const startTime = Date.now();
-  log.info({ jobId: job.id, type: job.type, workerId }, 'Processing job');
-
-  const queue = new WorkerQueue(redis, workerType);
-  const cached = await redis.get(`job:state:${job.id}`);
-  if (cached && (JSON.parse(cached) as Job).status === 'CANCELLED') {
-    log.info({ jobId: job.id }, 'Skipping cancelled job');
+  const [cached, cancelled] = await redis.mget(`job:state:${job.id}`, `job:cancelled:${job.id}`);
+  if (cancelled) return;
+  const state: Job | null = cached ? JSON.parse(cached) : null;
+  if (
+    state &&
+    (['CANCELLED', 'SUCCESS', 'DEAD'].includes(state.status) ||
+      (job.dispatchId ?? job.id) !== (state.dispatchId ?? state.id) ||
+      (job.retryCount ?? 0) < state.retryCount)
+  )
     return;
-  }
 
-  const locked = await queue.acquireLock(job.id, workerId, 60);
-  if (!locked) {
-    log.warn({ jobId: job.id }, 'Job already locked by another worker');
-    return;
-  }
-
-  const processingKey = `processing:job:${job.id}`;
-  let lockExtender: NodeJS.Timeout | undefined;
-
-  try {
-    await redis.set(processingKey, workerId, 'EX', 86400);
-
-    await publishMessage(producer, KAFKA_TOPICS.JOB_STATE_CHANGE, job.id, {
-      jobId: job.id,
-      previousStatus: 'QUEUED',
-      newStatus: 'RUNNING',
-      timestamp: new Date().toISOString(),
-      workerId,
-      correlationId: job.correlationId,
-    });
-
-    lockExtender = setInterval(() => {
-      queue.extendLock(job.id, workerId, 60).catch((err) => {
-        log.error({ err, jobId: job.id, workerId }, 'Failed to extend job lock');
-      });
-    }, 15000);
-
-    const result = await execute(job);
-
-    const duration = Date.now() - startTime;
-    await redis.set(
-      `metrics:${workerType}:job_duration:${job.id}`,
-      duration.toString(),
-      'EX',
-      3600,
-    );
-
-    if (result.success) {
-      await publishMessage(producer, KAFKA_TOPICS.JOB_COMPLETED, job.id, {
-        jobId: job.id,
-        workerType,
-        duration,
-        result: result.result,
-        correlationId: job.correlationId,
-        metadata: { workerId, duration },
-      });
-
-      if (job.onSuccess) {
-        await handleJobChaining(job.onSuccess, producer, job.correlationId);
-      }
-    } else {
-      await redis.incr(`metrics:${workerType}:failed`);
-      await publishMessage(producer, KAFKA_TOPICS.JOB_FAILED, job.id, {
-        jobId: job.id,
-        workerType,
-        errorMessage: result.error || 'Unknown error',
-        correlationId: job.correlationId,
-        metadata: { workerId, duration },
-      });
-
-      if (job.onFailure) {
-        await handleJobChaining(job.onFailure, producer, job.correlationId);
-      }
-    }
-  } catch (err) {
-    const errorMessage = err instanceof Error ? err.message : 'Unknown error';
-    log.error({ err, jobId: job.id, workerId }, 'Job processing failed');
-
-    await redis.incr(`metrics:${workerType}:failed`);
-    await publishMessage(producer, KAFKA_TOPICS.JOB_FAILED, job.id, {
-      jobId: job.id,
-      workerType,
-      errorMessage,
-      correlationId: job.correlationId,
-      metadata: { workerId },
-    });
-  } finally {
-    if (lockExtender) {
-      clearInterval(lockExtender);
-    }
-    await redis.del(processingKey);
-    await queue.releaseLock(job.id, workerId);
-  }
-}
-
-/**
- * Handle job chaining — submit the next job when the current one completes.
- */
-async function handleJobChaining(
-  chain: JobChaining,
-  producer: Producer,
-  correlationId: string,
-): Promise<void> {
-  const nextJob = {
-    id: uuidv4(),
-    type: chain.nextJobType,
-    priority: chain.priority,
-    payload: chain.payload,
-    idempotencyKey: null,
-    maxRetries: 3,
-    scheduledAt: null,
-    onSuccess: null,
-    onFailure: null,
-    webhookUrl: null,
+  const attempt = {
+    jobId: job.id,
+    workerType,
+    workerId,
+    correlationId: job.correlationId,
+    dispatchId: job.dispatchId,
+    retryCount: job.retryCount ?? 0,
   };
-
-  await publishMessage(producer, KAFKA_TOPICS.JOB_SUBMITTED, nextJob.id, {
-    ...nextJob,
-    status: 'PENDING',
-    correlationId,
-    retryCount: 0,
-    createdAt: new Date().toISOString(),
-    updatedAt: new Date().toISOString(),
+  await publishMessage(producer, KAFKA_TOPICS.JOB_STATE_CHANGE, job.id, {
+    ...attempt,
+    previousStatus: 'QUEUED',
+    newStatus: 'RUNNING',
+    timestamp: new Date().toISOString(),
   });
 
-  log.info(
-    { parentCorrelationId: correlationId, nextJobId: nextJob.id, nextType: nextJob.type },
-    'Chained job submitted',
+  let result: Awaited<ReturnType<typeof execute>>;
+  try {
+    result = await execute(job);
+  } catch (err) {
+    result = { success: false, error: err instanceof Error ? err.message : 'Unknown error' };
+  }
+  if (!(await renew())) throw new Error('Job processing lease expired');
+
+  const duration = Date.now() - startTime;
+  await publishMessage(
+    producer,
+    result.success ? KAFKA_TOPICS.JOB_COMPLETED : KAFKA_TOPICS.JOB_FAILED,
+    job.id,
+    {
+      ...attempt,
+      duration,
+      result: result.result,
+      errorMessage: result.error,
+      metadata: { workerId, duration },
+    },
   );
+  redis
+    .set(`metrics:${workerType}:job_duration:${job.id}`, duration.toString(), 'EX', 3600)
+    .catch((err) => log.warn({ err }, 'Metrics write failed'));
+  if (!result.success) {
+    redis
+      .incr(`metrics:${workerType}:failed`)
+      .catch((err) => log.warn({ err }, 'Metrics write failed'));
+  }
 }
 
 /**
- * Reclaim orphaned jobs — jobs locked by dead workers with expired locks.
+ * Recover expired leases and processing markers from older workers.
  */
 async function reclaimOrphans(
   redis: ReturnType<typeof getRedisClient>,
   workerType: JobType,
 ): Promise<void> {
   const queue = new WorkerQueue(redis, workerType);
+  await queue.recover();
   const expired = await queue.findExpiredLocks();
 
   if (expired.length > 0) {
     log.warn({ count: expired.length, workerType }, 'Reclaiming orphaned jobs');
 
     for (const jobId of expired) {
-      const claimed = await redis.set(`reclaim:job:${jobId}`, '1', 'EX', 30, 'NX');
-      if (claimed !== 'OK') continue;
-
       const cached = await redis.get(`job:state:${jobId}`);
       if (cached) {
         const job: Job = JSON.parse(cached);
-        if (!['SUCCESS', 'DEAD', 'CANCELLED'].includes(job.status)) {
-          await queue.enqueue(job);
-        }
+        if (job.type !== workerType) continue;
+        await redis.eval(
+          `
+          if redis.call('EXISTS', KEYS[1]) == 1 and redis.call('EXISTS', KEYS[2]) == 0 then
+            if ARGV[1] ~= '' then redis.call('RPUSH', KEYS[3], ARGV[1]) end
+            redis.call('DEL', KEYS[1])
+          end
+          `,
+          3,
+          `processing:job:${jobId}`,
+          `lock:job:${jobId}`,
+          `queue:${workerType}`,
+          ['SUCCESS', 'DEAD', 'CANCELLED'].includes(job.status) ? '' : cached,
+        );
       }
-      await redis.del(`processing:job:${jobId}`);
     }
   }
 }
@@ -262,8 +199,7 @@ async function reclaimOrphans(
  * Start a worker pool for a specific job type.
  *
  * Workers pull jobs from a Redis-backed FIFO queue, process them with controlled
- * concurrency via a semaphore, send heartbeats every 5 seconds to signal they're alive,
- * and periodically reclaim orphaned jobs from dead workers.
+ * concurrency via a semaphore, renew active leases, and reclaim expired ones.
  *
  * @param config - Worker configuration including type, concurrency, and infra connections
  * @param execute - The job execution function, specific to the worker type
@@ -276,10 +212,7 @@ export async function startWorker(
 ): Promise<void> {
   const redis = getRedisClient(config.redis);
   const producer = await getProducer(config.kafka);
-  // BLPOP blocks every subsequent command on its connection. Keep lifecycle,
-  // lock renewal and heartbeat operations on the ordinary client.
-  const blockingRedis = redis.duplicate();
-  const queue = new WorkerQueue(blockingRedis, config.workerType);
+  const queue = new WorkerQueue(redis, config.workerType);
   const semaphore = new Semaphore(config.maxConcurrency);
   const workerId = `${config.workerType}-worker-${uuidv4().slice(0, 8)}`;
 
@@ -308,24 +241,50 @@ export async function startWorker(
     });
   }, 10_000);
 
+  let stopping = false;
   async function workLoop(): Promise<void> {
-    while (true) {
+    while (!stopping) {
       await semaphore.acquire();
-
+      if (stopping) {
+        semaphore.release();
+        break;
+      }
       try {
-        const job = await queue.dequeue(5);
-        if (!job) {
+        const claimed = await queue.claim();
+        if (!claimed) {
           semaphore.release();
+          await delay(100);
           continue;
         }
-
-        await redis.incr(`metrics:${config.workerType}:dequeued`);
-        processJob(job, workerId, producer, redis, config.workerType, execute).finally(() =>
-          semaphore.release(),
-        );
+        const { job, receipt } = claimed;
+        const run = async () => {
+          const owner = receipt.slice(0, 36);
+          if (!(await queue.acquireLock(job.id, owner, 60))) {
+            throw new Error('Job is locked; claim will be recovered');
+          }
+          const renew = async () =>
+            (await queue.renew(receipt)) && (await queue.extendLock(job.id, owner, 60));
+          const lockExtender = setInterval(() => {
+            renew().catch((err) => log.error({ err, jobId: job.id }, 'Lease renewal failed'));
+          }, 15000);
+          try {
+            redis
+              .incr(`metrics:${config.workerType}:dequeued`)
+              .catch((err) => log.warn({ err }, 'Metrics write failed'));
+            await processJob(job, workerId, producer, redis, config.workerType, execute, renew);
+            await queue.acknowledge(receipt);
+          } finally {
+            clearInterval(lockExtender);
+            await queue.releaseLock(job.id, owner);
+          }
+        };
+        run()
+          .catch((err) => log.error({ err, jobId: job.id }, 'Job left for lease recovery'))
+          .finally(() => semaphore.release());
       } catch (err) {
         semaphore.release();
-        log.error({ err }, 'Work loop error, releasing semaphore');
+        log.error({ err }, 'Worker claim failed');
+        await delay(1000);
       }
     }
   }
@@ -337,7 +296,7 @@ export async function startWorker(
     clearInterval(heartbeatTimer);
     clearInterval(reclaimer);
     metricsServer.close();
-    blockingRedis.disconnect();
+    stopping = true;
   });
 }
 

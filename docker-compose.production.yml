@@ -2,8 +2,6 @@ x-application-environment: &application-environment
   KAFKA_BROKERS: kafka:9092
   REDIS_HOST: redis
   REDIS_PORT: '6379'
-  DATABASE_URL: postgresql://taskqueue:${POSTGRES_PASSWORD}@postgres:5432/taskqueue
-  JWT_SECRET: ${JWT_SECRET}
   LOG_LEVEL: ${LOG_LEVEL:-info}
   NODE_ENV: production
   OTLP_ENDPOINT: http://jaeger:4318/v1/traces
@@ -146,7 +144,9 @@ services:
   migrate:
     image: ${IMAGE_REPOSITORY}/state-manager:${IMAGE_TAG}
     restart: 'no'
-    environment: *application-environment
+    environment:
+      <<: *application-environment
+      DATABASE_URL: postgresql://taskqueue:${POSTGRES_PASSWORD}@postgres:5432/taskqueue
     command: ['node', 'services/state-manager/dist/run-migrate.js']
     depends_on: *application-dependencies
     networks:
@@ -159,6 +159,9 @@ services:
     image: ${IMAGE_REPOSITORY}/api-gateway:${IMAGE_TAG}
     environment:
       <<: *application-environment
+      DATABASE_URL: postgresql://taskqueue:${POSTGRES_PASSWORD}@postgres:5432/taskqueue
+      JWT_SECRET: ${JWT_SECRET}
+      TRUST_PROXY_HOPS: "1"
       PORT: '3000'
     depends_on: *application-dependencies
     healthcheck:
@@ -180,6 +183,7 @@ services:
     image: ${IMAGE_REPOSITORY}/scheduler:${IMAGE_TAG}
     environment:
       <<: *application-environment
+      DATABASE_URL: postgresql://taskqueue:${POSTGRES_PASSWORD}@postgres:5432/taskqueue
       METRICS_PORT: '3200'
     depends_on: *application-dependencies
     healthcheck:
@@ -201,6 +205,7 @@ services:
     image: ${IMAGE_REPOSITORY}/state-manager:${IMAGE_TAG}
     environment:
       <<: *application-environment
+      DATABASE_URL: postgresql://taskqueue:${POSTGRES_PASSWORD}@postgres:5432/taskqueue
       METRICS_PORT: '3300'
     depends_on: *application-dependencies
     healthcheck:
@@ -222,6 +227,7 @@ services:
     image: ${IMAGE_REPOSITORY}/notifier:${IMAGE_TAG}
     environment:
       <<: *application-environment
+      WEBHOOK_ALLOWED_ORIGINS: ${WEBHOOK_ALLOWED_ORIGINS:-}
       PORT: '3400'
     depends_on:
       kafka-init:

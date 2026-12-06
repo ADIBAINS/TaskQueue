@@ -22,9 +22,12 @@ spec:
           envFrom:
             - configMapRef:
                 name: taskqueue-config
-            - secretRef:
-                name: taskqueue-secrets
           env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: taskqueue-secrets
+                  key: DATABASE_URL
             - name: SERVICE_NAME
               value: scheduler
           resources:

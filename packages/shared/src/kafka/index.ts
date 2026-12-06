@@ -110,6 +110,7 @@ export async function createConsumer(
   groupId: string,
   topics: string[],
   handler: EachMessageHandler,
+  fromBeginning = false,
 ): Promise<Consumer> {
   const kafka = getKafkaClient(config);
   const consumer = kafka.consumer({
@@ -122,7 +123,7 @@ export async function createConsumer(
   await consumer.connect();
   log.info({ groupId, topics }, 'Kafka consumer connected');
 
-  await consumer.subscribe({ topics, fromBeginning: false });
+  await consumer.subscribe({ topics, fromBeginning });
 
   await consumer.run({
     eachMessage: handler,

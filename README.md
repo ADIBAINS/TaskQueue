@@ -137,11 +137,11 @@ The worker queues and state cache share a Redis instance. The metrics exporter r
 
 ```mermaid
 flowchart TD
-    I["Immediate submission"] --> H["PriorityQueue · local min-heap"]
+    I["Immediate submission"] --> H["Redis priority sorted set"]
     D["Scheduled submission"] --> Z[("DelayedQueue · Redis sorted set")]
-    Z -->|poll due jobs every 500 ms| H
+    Z -->|promote due jobs every 200 ms| H
     H -->|up to 100 jobs every 200 ms| Q[("WorkerQueue · FIFO list per type")]
-    Q -->|BLPOP| W["Worker runner · acquire lock and execute"]
+    Q -->|Atomic claim| W["Worker runner · renew lease and execute"]
     W -->|job.completed via Kafka| OK["State manager records SUCCESS"]
     W -->|job.failed via Kafka| B{"Next failure count reaches maxRetries?"}
     B -->|Yes| DLQ["State manager records DEAD and adds a DLQ entry"]
@@ -152,18 +152,19 @@ flowchart TD
 
 | Stage | Implementation |
 | --- | --- |
-| Accept | The gateway validates the request and uses the job ID as the Kafka message key. An optional idempotency key lets a client repeat a submission for 24 hours. |
-| Schedule | Immediate jobs enter a process-local binary min-heap (1 is highest priority, 5 is lowest). Future jobs and retries wait in the Redis sorted set `delayed:scheduler` until due. |
-| Dispatch | The scheduler appends ready jobs to `queue:email`, `queue:image`, or `queue:data`. Each list is FIFO, so priority applies while a job is in the heap. |
-| Execute | A worker uses `BLPOP` on its list. A semaphore bounds concurrency and a renewable Redis owner lock guards execution. Processing markers let workers reclaim abandoned jobs. |
-| Record | The state manager maintains the durable `jobs` and `audit_log` tables and a one-hour Redis status cache. The API reads single-job lookups from the cache and job lists from PostgreSQL. |
+| Accept | The gateway validates the request and uses the job ID as the Kafka message key. An optional idempotency key reserves the same job ID for repeated submissions. |
+| Schedule | Immediate jobs enter a Redis sorted set (1 is highest priority, 5 is lowest). Future jobs and retries move to the ready set when they are due. |
+| Dispatch | The scheduler appends ready jobs to `queue:email`, `queue:image`, or `queue:data`. Each list is FIFO, so priority applies before a job enters the worker list. |
+| Execute | A worker atomically moves a job from its list into a renewable processing lease. A semaphore bounds concurrency. |
+| Record | The state manager persists transitions and their Kafka offsets together. Redis keeps active state and caches terminal state for one hour. The API falls back to PostgreSQL when the cache is empty. |
 | Recover | A retryable failure enters `FAILED` and returns to the delayed queue with exponential backoff and jitter. When the failure count reaches the configured limit, the state manager marks the job `DEAD` and writes a `dlq` entry. |
 
 The usual path is `PENDING → QUEUED → RUNNING → SUCCESS`. Delayed jobs pass through
 `SCHEDULED`. A client can cancel a job while it is pending, scheduled, or queued.
-A worker can lose its lock after an external side effect, so handlers must tolerate
-repeated execution. Worker pools scale by type. The scheduler's in-memory heap assumes
-one scheduler replica, and each notifier keeps its own WebSocket subscriptions.
+Delivery is at least once. A worker can lose its lease after an external side effect,
+so handlers must tolerate repeated execution. Expired leases return to their original
+worker queue. Each notifier receives status updates through Redis Pub/Sub
+and forwards them to its local WebSocket clients.
 
 [Queue primitives](packages/shared/src/queue/) · [State transitions](services/state-manager/src/transitions.ts) · [Database schema](services/state-manager/migrations/001_core_tables.sql)
 
@@ -192,6 +193,10 @@ pnpm taskqueue --help
 | Prometheus | http://localhost:9090  | Local metrics                             |
 | Jaeger     | http://localhost:16686 | Traces when `OTLP_ENDPOINT` is configured |
 | WebSocket  | ws://localhost:3400    | Job update subscriptions                  |
+
+Job status requires a bearer JWT. To watch a job, call `POST /jobs/:id/watch-ticket`
+with the JWT, then use the returned ticket as the bearer credential on the WebSocket
+upgrade. Tickets expire after 30 seconds and authorize one connection for the selected job.
 
 ## Public demo deployment
 
@@ -261,7 +266,7 @@ Compose operations. The normal Compose configuration remains available for other
 
 After migrations and `pnpm start`, run `pnpm test:live`. This opt-in verifier uses the
 root `.env`, creates isolated jobs and a cron definition, checks REST validation,
-authentication, all three worker types, durable state, WebSocket delivery, sequential
+authentication, all three worker types, durable state, WebSocket delivery, concurrent
 idempotency, cancellation, retry, DLQ requeue, and cron dispatch/disabling. It leaves
 job/audit records for inspection and disables its cron definition. Run it only against
 a development database; no real worker integrations should be configured.
