@@ -8,6 +8,11 @@ import type { Producer } from 'kafkajs';
 import { v4 as uuidv4, v5 as uuidv5 } from 'uuid';
 import type { Pool } from 'pg';
 import {
+  imageOptions,
+  uploadKey,
+  uploadTTL,
+  outputKey,
+  isRaster,
   createLogger,
   rowToJob,
   WorkerQueue,
@@ -93,6 +98,21 @@ export async function startAPIGateway(config: APIGatewayConfig): Promise<void> {
   const localConsole = localConsoleEnabled();
   app.use('/console', consoleRouter(config.jwtSecret, localConsole));
 
+  app.post(
+    '/uploads',
+    authenticate(config.jwtSecret),
+    express.raw({ type: ['image/png', 'image/jpeg', 'image/webp'], limit: '8mb', inflate: false }),
+    async (req, res) => {
+      if (!Buffer.isBuffer(req.body) || !isRaster(req.body)) {
+        res.status(415).json({ error: 'Upload a PNG, JPEG or WebP image' });
+        return;
+      }
+      const uploadId = uuidv4();
+      await redis.set(uploadKey(uploadId), req.body, 'EX', uploadTTL);
+      res.set('Cache-Control', 'no-store').status(201).json({ uploadId });
+    },
+  );
+
   /**
    * POST /jobs - Submit a new job
    */
@@ -168,6 +188,19 @@ export async function startAPIGateway(config: APIGatewayConfig): Promise<void> {
       if (webhookUrl != null && (typeof webhookUrl !== 'string' || webhookUrl.length > 2048)) {
         res.status(400).json({ error: 'Invalid webhook URL' });
         return;
+      }
+
+      if (type === 'image' && 'uploadId' in payload) {
+        try {
+          imageOptions(payload);
+        } catch (error) {
+          res.status(400).json({ error: (error as Error).message });
+          return;
+        }
+        if (scheduledAt && Date.parse(scheduledAt) > Date.now() + (uploadTTL - 60) * 1000) {
+          res.status(400).json({ error: 'Schedule uploaded images within 59 minutes' });
+          return;
+        }
       }
 
       const job: PendingJob = {
@@ -296,6 +329,24 @@ export async function startAPIGateway(config: APIGatewayConfig): Promise<void> {
     return result?.rows[0] ? rowToJob(result.rows[0]) : null;
   }
 
+  app.get('/jobs/:id/download', authenticate(config.jwtSecret), async (req, res) => {
+    const job = await findJob(req.params.id as string);
+    if (!job || job.type !== 'image' || !job.payload.uploadId || job.status !== 'SUCCESS') {
+      res.status(404).json({ error: 'No completed file for this job' });
+      return;
+    }
+    const output = await redis.getBuffer(outputKey(job.id));
+    if (!output) {
+      res.status(410).json({ error: 'File expired. Submit the image again.' });
+      return;
+    }
+    const { format } = imageOptions(job.payload);
+    res
+      .set('Cache-Control', 'private, no-store')
+      .attachment(`taskqueue-${job.id}.${format}`)
+      .send(output);
+  });
+
   app.get('/jobs/:id', authenticate(config.jwtSecret), async (req, res) => {
     const job = await findJob(req.params.id as string);
     if (!job) {
@@ -327,6 +378,7 @@ export async function startAPIGateway(config: APIGatewayConfig): Promise<void> {
         scheduledAt,
         startedAt,
         completedAt,
+        ...(job.type === 'image' && job.payload.uploadId ? { payload: job.payload } : {}),
         failedAt,
         createdAt,
         updatedAt,

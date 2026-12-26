@@ -1,4 +1,12 @@
-import { startWorker } from '@taskqueue/shared';
+import { processUpload } from './process';
+import {
+  startWorker,
+  getRedisClient,
+  outputKey,
+  outputTTL,
+  uploadKey,
+  imageOptions,
+} from '@taskqueue/shared';
 import type { Job } from '@taskqueue/shared';
 
 const config = {
@@ -16,6 +24,17 @@ const config = {
 };
 
 startWorker(config, async (job: Job) => {
+  if ('uploadId' in job.payload) {
+    const options = imageOptions(job.payload);
+    const redis = getRedisClient(config.redis);
+    const input = await redis.getBuffer(uploadKey(options.uploadId));
+    if (!input) return { success: false, error: 'Upload expired. Upload the image again.' };
+    const output = await processUpload(input, options);
+    if (output.length > 16 * 1024 * 1024)
+      return { success: false, error: 'Result exceeds 16 MB. Reduce dimensions or use WebP.' };
+    await redis.set(outputKey(job.id), output, 'EX', outputTTL);
+    return { success: true, result: { format: options.format, bytes: output.length } };
+  }
   const { url, width, height, format, quality, operations } = job.payload as {
     url?: string;
     width?: number;

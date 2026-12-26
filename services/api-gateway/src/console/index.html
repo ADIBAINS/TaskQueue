@@ -2,9 +2,14 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content"
+    />
     <meta name="color-scheme" content="light" />
-    <title>Submit a job · TaskQueue</title>
+    <title>TaskQueue Studio</title>
+    <meta name="theme-color" content="#ffffff" />
+    <link rel="manifest" href="./manifest.webmanifest" />
     <link rel="apple-touch-icon" href="./icon-180.png" />
     <link rel="icon" type="image/png" sizes="32x32" href="./favicon-32.png" />
     <link rel="icon" type="image/png" sizes="192x192" href="./icon-192.png" />
@@ -18,6 +23,7 @@
         <div class="brand">
           <img src="./favicon.svg?v=round" alt="" width="28" height="28" />TaskQueue
         </div>
+        <button id="install" class="secondary" hidden>Install app</button>
         <div class="connection">
           <span id="connection-dot"></span><span id="connection-label">Connecting</span>
         </div>
@@ -25,8 +31,9 @@
     </header>
     <main class="shell">
       <div class="page-heading">
-        <h1>Submit a job</h1>
-        <p>Queue a task and track it through completion.</p>
+        <h1>Project studio</h1>
+        <p>Build an install kit for your web app or resize an image.</p>
+        <p id="offline" role="status" hidden>Offline. Reconnect to run jobs and download files.</p>
       </div>
       <form id="auth-form" class="auth-form" hidden>
         <label
@@ -46,20 +53,49 @@
       <div class="workspace">
         <section class="panel composer" aria-labelledby="composer-title">
           <div class="panel-title">
-            <h2 id="composer-title">Job configuration</h2>
+            <h2 id="composer-title">New job</h2>
           </div>
           <form id="job-form">
             <fieldset class="job-type">
-              <legend>Job type</legend>
+              <legend class="sr-only">Job type</legend>
               <div class="type-options">
                 <label
-                  ><input type="radio" name="type" value="email" checked /><span>Email</span></label
+                  ><input type="radio" name="type" value="kit" checked /><span>PWA kit</span></label
                 >
-                <label><input type="radio" name="type" value="image" /><span>Image</span></label>
+                <label><input type="radio" name="type" value="image" /><span>Resize</span></label>
+                <label><input type="radio" name="type" value="email" /><span>Email</span></label>
                 <label><input type="radio" name="type" value="data" /><span>Data</span></label>
               </div>
             </fieldset>
-            <fieldset class="fields" data-type="email" aria-label="Email fields">
+
+            <fieldset class="fields" id="upload" aria-label="Source file">
+              <label class="picker">
+                <canvas id="preview" width="144" height="144" aria-hidden="true"></canvas>
+                <span
+                  ><strong id="file-label">Choose a logo</strong
+                  ><small>PNG, JPEG or WebP · Up to 8 MB</small></span
+                >
+                <input id="source" type="file" accept="image/png,image/jpeg,image/webp" required />
+              </label>
+            </fieldset>
+            <fieldset class="fields" data-type="kit" aria-label="App settings">
+              <div class="app-settings">
+                <label
+                  >App name<input
+                    name="appName"
+                    maxlength="60"
+                    required
+                    placeholder="My project"
+                    pattern=".*\S.*"
+                /></label>
+                <label>Theme<input type="color" name="color" value="#254cdc" /></label>
+              </div>
+              <p class="hint">
+                Your ZIP includes four app icons, a manifest, an offline fallback and setup
+                instructions. Use a square logo for best results.
+              </p>
+            </fieldset>
+            <fieldset class="fields" data-type="email" aria-label="Email fields" hidden disabled>
               <label
                 >Recipient <input name="to" type="email" required placeholder="name@example.com"
               /></label>
@@ -69,28 +105,31 @@
               </label>
             </fieldset>
             <fieldset class="fields" data-type="image" aria-label="Image fields" hidden disabled>
-              <label
-                >Image URL
-                <input name="url" type="url" required placeholder="https://example.com/image.png"
-              /></label>
+              <p class="hint">Fit within these bounds without stretching or enlarging the image.</p>
               <div class="pair">
                 <label
-                  >Width <input name="width" type="number" min="1" max="10000" value="800" required
+                  >Max width
+                  <input name="width" type="number" min="1" max="4096" value="800" required
                 /></label>
                 <label
-                  >Height
-                  <input name="height" type="number" min="1" max="10000" value="600" required
+                  >Max height
+                  <input name="height" type="number" min="1" max="4096" value="600" required
                 /></label>
               </div>
-              <label
-                >Format
-                <select name="format">
-                  <option value="jpeg">JPEG</option>
-                  <option value="png">PNG</option>
-                  <option value="webp">WebP</option>
-                  <option value="avif">AVIF</option>
-                </select></label
-              >
+              <div class="pair">
+                <label
+                  >Format
+                  <select name="format">
+                    <option value="jpeg">JPEG</option>
+                    <option value="png">PNG</option>
+                    <option value="webp" selected>WebP</option>
+                    <option value="avif">AVIF</option>
+                  </select></label
+                >
+                <label id="quality-label"
+                  >Quality<input type="number" name="quality" min="1" max="100" value="80" required
+                /></label>
+              </div>
             </fieldset>
             <fieldset class="fields" data-type="data" aria-label="Data fields" hidden disabled>
               <label
@@ -144,7 +183,7 @@
               <button id="submit-button" class="primary" type="submit" disabled>
                 Submit job <span aria-hidden="true">↗</span>
               </button>
-              <small>Demo workers simulate execution.</small>
+              <small id="job-note">Files available for 24 hours</small>
             </div>
           </form>
         </section>
@@ -153,6 +192,7 @@
             <h2 id="activity-title">Recent jobs</h2>
             <button id="refresh" class="secondary" type="button" disabled>Refresh</button>
           </div>
+          <p id="download-error" role="alert" hidden></p>
           <p id="activity-message" class="empty" role="status">Connecting to TaskQueue…</p>
           <ul id="job-list" class="job-list" aria-label="Recent jobs"></ul>
         </section>

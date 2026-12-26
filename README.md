@@ -5,9 +5,8 @@ accepts jobs through a REST API or CLI, prioritizes and schedules them, dispatch
 specialized worker pools, persists lifecycle state, and publishes live updates through
 WebSockets.
 
-The included email, image, and data workers validate payloads and simulate execution,
-including intermittent failures. You can use them to exercise scheduling, retries, and
-recovery locally. To connect an external service, replace the corresponding worker handler.
+**TaskQueue Studio** builds PWA starter kits and resizes uploaded images with Sharp.
+The email, data and URL-based image examples still simulate execution.
 
 [Installation](#installation) · [Usage](#usage) · [High-level design](#high-level-design-hld) · [Low-level design](#low-level-design-lld)
 
@@ -50,12 +49,33 @@ stack, press Ctrl+C and run `docker compose down`.
 
 ## Usage
 
-Open the [TaskQueue console](http://localhost:3000/console/) to submit email, image,
-or data jobs and view recent state changes. Supply a bearer token for an authenticated
-deployment. For a local development session, start the services with
-`TASKQUEUE_LOCAL_CONSOLE=1 pnpm start`. This binds the gateway to `127.0.0.1` and
-lets local processes obtain a 15-minute token. Use it only on a trusted development
-machine. Production mode disables local sign-in.
+### Project studio
+
+After installing dependencies, setting up `.env` and running `pnpm build`, use
+`./tq studio` in place of the Compose, migration and start commands above.
+Open [TaskQueue Studio](http://127.0.0.1:3000/console/) when the gateway starts.
+Press Ctrl+C to stop the app, then run `docker compose stop` to stop infrastructure.
+Rebuild after source changes.
+
+- **PWA kit** — Upload a square logo, enter your project's name and choose a theme
+  color. Download the ZIP from Recent jobs. Its README explains how to add the
+  manifest, icons and offline fallback to your existing web app. Merge changes
+  if your project already has a service worker.
+- **Resize** — Choose maximum dimensions and export a JPEG, PNG, WebP or AVIF.
+  The worker preserves aspect ratio and never enlarges smaller images.
+- **Install Studio** — Use Install app when offered or your browser's install menu.
+  The public shell works offline. Processing and downloads need a running backend.
+  Installing another project requires serving that project's files separately.
+
+Uploads accept PNG, JPEG and WebP up to 8 MiB and 32 megapixels. Redis holds inputs
+for one hour and results up to 16 MiB for 24 hours. Job metadata remains in the queue
+history. All authenticated users share this workspace and can download its outputs.
+Use trusted files on a private deployment. The local launcher enables
+`TASKQUEUE_LOCAL_CONSOLE=1` and binds the gateway to loopback. Local processes can
+obtain 15-minute tokens. Production disables local sign-in. To access Studio on a phone
+use an HTTPS deployment with bearer authentication.
+
+### CLI
 
 From the repository root, run `./tq submit` to enter a job interactively.
 For repeatable commands, pass fields directly without writing JSON.

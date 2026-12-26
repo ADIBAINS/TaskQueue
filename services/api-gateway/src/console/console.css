@@ -247,19 +247,23 @@ button {
   border: 1px solid var(--color-accent);
   padding: 9px 15px;
 }
-.primary:hover:enabled {
-  background: var(--color-accent-hover);
-}
-.primary span {
-  margin-inline-start: 5px;
+@media (hover: hover) and (pointer: fine) {
+  .primary:hover:enabled {
+    background: var(--color-accent-hover);
+  }
+  .primary span {
+    margin-inline-start: 5px;
+  }
 }
 .secondary {
   border: 1px solid var(--color-line);
   background: var(--color-panel);
   font-size: 12px;
 }
-.secondary:hover:enabled {
-  background: var(--color-paper);
+@media (hover: hover) and (pointer: fine) {
+  .secondary:hover:enabled {
+    background: var(--color-paper);
+  }
 }
 .auth-form {
   display: flex;
@@ -323,8 +327,10 @@ button {
   color: var(--color-accent);
   background: transparent;
 }
-.job-id:hover {
-  text-decoration: underline;
+@media (hover: hover) and (pointer: fine) {
+  .job-id:hover {
+    text-decoration: underline;
+  }
 }
 .job-status {
   padding: 3px 7px;
@@ -365,5 +371,173 @@ button {
   #job-form,
   .job-list li {
     padding-inline: 12px;
+  }
+}
+html {
+  -webkit-tap-highlight-color: transparent;
+  -webkit-text-size-adjust: 100%;
+}
+body {
+  min-height: 100dvh;
+  padding-bottom: env(safe-area-inset-bottom);
+}
+.topbar {
+  padding-top: env(safe-area-inset-top);
+}
+.shell {
+  padding-inline: max(env(safe-area-inset-left), env(safe-area-inset-right));
+}
+#install {
+  margin-left: auto;
+}
+button,
+summary,
+.picker {
+  touch-action: manipulation;
+  user-select: none;
+}
+button:active:enabled {
+  opacity: 0.78;
+}
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  clip-path: inset(50%);
+  overflow: hidden;
+}
+.type-options {
+  grid-template-columns: 1.25fr 1fr 1fr 1fr;
+}
+.type-options span {
+  padding: 10px 2px;
+}
+.picker {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  border: 1px dashed #9eb1dc;
+  padding: 18px;
+  background: #f7f9ff;
+  border-radius: 10px;
+  cursor: pointer;
+}
+.picker input {
+  position: absolute;
+  inset: 0;
+  height: 100%;
+  opacity: 0;
+  cursor: pointer;
+}
+.picker:focus-within {
+  outline: 2px solid var(--color-accent);
+}
+.picker span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.picker strong {
+  display: block;
+  color: var(--color-accent);
+  font-size: 16px;
+}
+.picker small {
+  font-weight: 400;
+}
+#preview {
+  width: 64px;
+  height: 64px;
+  border-radius: 14px;
+  flex-shrink: 0;
+}
+.app-settings {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 68px;
+  gap: 14px;
+}
+.app-settings input {
+  height: 44px;
+}
+.fields input[type='color'] {
+  cursor: pointer;
+  padding: 4px;
+}
+.hint {
+  font-size: 13px;
+  color: var(--color-muted);
+}
+.job-list li > div {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.job-list li {
+  flex-wrap: wrap;
+}
+.job-list li > div:first-child {
+  flex: 1;
+  min-width: 90px;
+}
+.download {
+  background: var(--color-accent-soft);
+  border: 0;
+  color: var(--color-accent);
+  font-size: 13px;
+}
+#download-error {
+  padding: 12px 20px;
+  color: var(--color-negative);
+}
+#offline {
+  color: var(--color-warning);
+}
+@media (pointer: coarse) {
+  input,
+  textarea,
+  select {
+    font-size: 16px;
+  }
+  button,
+  summary,
+  .type-options span {
+    min-height: 44px;
+  }
+  .job-id {
+    min-height: 32px;
+  }
+}
+@media (max-width: 480px) {
+  .connection {
+    font-size: 11px;
+    padding: 4px;
+  }
+  .brand {
+    font-size: 15px;
+    gap: 5px;
+  }
+  #install {
+    padding: 5px;
+  }
+  .page-heading {
+    padding-block: 26px 20px;
+  }
+  .type-options {
+    gap: 4px;
+    font-size: 13px;
+  }
+  .picker {
+    padding: 12px;
+    gap: 10px;
+  }
+  .job-list li {
+    gap: 5px;
+  }
+  .download {
+    padding: 7px;
+  }
+}
+@media (display-mode: standalone) {
+  #install {
+    display: none;
   }
 }

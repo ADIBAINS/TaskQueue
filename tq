@@ -2,6 +2,23 @@
 set -eu
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+if [ "${1:-}" = studio ]; then
+  cd "$root"
+  if [ ! -f .env ] || [ ! -f services/api-gateway/dist/console/manifest.webmanifest ]; then
+    echo 'Follow README installation to configure .env, then run pnpm build.' >&2
+    exit 1
+  fi
+  docker compose up -d postgres redis kafka-init
+  if [ "$(docker wait tq-kafka-init)" != 0 ]; then
+    echo 'Kafka setup failed. Check docker compose logs kafka-init.' >&2
+    exit 1
+  fi
+  node --env-file=.env services/state-manager/dist/run-migrate.js
+  echo 'Open http://127.0.0.1:3000/console/ when the gateway starts.'
+  echo 'Press Ctrl+C to stop the app. Run docker compose stop to stop infrastructure.'
+  TASKQUEUE_LOCAL_CONSOLE=1 exec node scripts/start.mjs
+fi
+
 entry="$root/services/cli/dist/index.js"
 if [ ! -f "$entry" ]; then
   printf '%s\n' 'Build the CLI first with pnpm --filter @taskqueue/cli build.' >&2
