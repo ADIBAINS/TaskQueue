@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { setTimeout as delay } from 'node:timers/promises';
 import { sign, decode } from 'jsonwebtoken';
 import WebSocket from 'ws';
 import { parseArgs, getBoolean, getInteger, getString } from './args.js';
@@ -8,6 +9,7 @@ import { completionScript } from './completion.js';
 import { commandHelp, mainHelp, VERSION } from './help.js';
 import { APIClient, APIError } from './http.js';
 import { parseJSONObject, readJSONValue } from './input.js';
+import { requireJobType, submissionInput } from './submit.js';
 import { printResult } from './output.js';
 import type { CLIConfig, GlobalOptions, ParsedArgs, RuntimeConfig } from './types.js';
 
@@ -28,13 +30,6 @@ function requirePositional(args: ParsedArgs, index: number, name: string): strin
   const value = args.positionals[index];
   if (!value) throw new Error(`Missing required argument: ${name}`);
   return value;
-}
-
-function requireJobType(value: string): 'email' | 'image' | 'data' {
-  if (!['email', 'image', 'data'].includes(value)) {
-    throw new Error('Job type must be email, image, or data');
-  }
-  return value as 'email' | 'image' | 'data';
 }
 
 function client(runtime: RuntimeConfig): APIClient {
@@ -167,7 +162,11 @@ async function handleAuth(
   throw new Error(`Unknown auth action: ${action}`);
 }
 
-async function handleJob(args: ParsedArgs, runtime: RuntimeConfig): Promise<unknown> {
+async function handleJob(
+  args: ParsedArgs,
+  runtime: RuntimeConfig,
+  shortcut = false,
+): Promise<unknown> {
   const action = requirePositional(args, 1, 'job action');
   const api = client(runtime);
 
@@ -175,22 +174,25 @@ async function handleJob(args: ParsedArgs, runtime: RuntimeConfig): Promise<unkn
     const type = getString(args, 'type');
     if (type) requireJobType(type);
     const status = getString(args, 'status');
-    const limit = getInteger(args, 'limit', { min: 1, max: 200 }) ?? 50;
+    const limit = getInteger(args, 'limit', { min: 1, max: 200 }) ?? (shortcut ? 10 : 50);
     const query = new URLSearchParams({ limit: String(limit) });
     if (type) query.set('type', type);
     if (status) query.set('status', status.toUpperCase());
     const result = await api.request<{ jobs: JSONObject[] }>('GET', `/jobs?${query.toString()}`, {
       authenticated: true,
     });
-    return result.jobs;
+    if (!process.stdout.isTTY || getBoolean(args, 'json')) return result.jobs;
+    return result.jobs.map(({ id, type, status, priority, created_at }) => ({
+      id,
+      type,
+      status,
+      priority,
+      created: created_at,
+    }));
   }
 
   if (action === 'submit') {
-    const type = requireJobType(requirePositional(args, 2, 'job type'));
-    const payload = await readJSONValue(
-      getString(args, 'payload'),
-      getString(args, 'payload-file'),
-    );
+    const { type, payload } = await submissionInput(args, shortcut);
     const priority = getInteger(args, 'priority', { min: 1, max: 5 }) ?? 3;
     const maxRetries = getInteger(args, 'max-retries', { min: 0, max: 100 }) ?? 3;
     const body: JSONObject = { type, priority, maxRetries, payload };
@@ -219,35 +221,47 @@ async function handleJob(args: ParsedArgs, runtime: RuntimeConfig): Promise<unkn
     });
   }
   if (action === 'watch') {
-    return watchJob(runtime, jobId, getInteger(args, 'timeout', { min: 1 }));
+    return watchJob(runtime, jobId, args);
   }
   throw new Error(`Unknown job action: ${action}`);
 }
 
-async function watchJob(
-  runtime: RuntimeConfig,
-  jobId: string,
-  timeoutSeconds?: number,
-): Promise<unknown> {
-  const current = await client(runtime).request<{ job: JSONObject }>(
-    'GET',
-    `/jobs/${encodeURIComponent(jobId)}`,
-    { authenticated: true },
-  );
-  if (['SUCCESS', 'FAILED', 'DEAD', 'CANCELLED'].includes(String(current.job.status))) {
-    process.stdout.write(
-      `${JSON.stringify({
-        type: 'job_update',
-        jobId,
-        previousStatus: current.job.status,
-        newStatus: current.job.status,
-        terminal: true,
-      })}\n`,
-    );
+async function watchJob(runtime: RuntimeConfig, jobId: string, args: ParsedArgs): Promise<unknown> {
+  const timeoutSeconds = getInteger(args, 'timeout', { min: 1 });
+  const api = client(runtime);
+  const globals = globalOptions(args);
+  const terminal = (status: unknown) => ['SUCCESS', 'DEAD', 'CANCELLED'].includes(String(status));
+  const printUpdate = (update: JSONObject) => {
+    if (globals.quiet) return;
+    const text =
+      process.stdout.isTTY && !globals.json
+        ? `${jobId}  ${update.newStatus}`
+        : JSON.stringify(update);
+    process.stdout.write(`${text}\n`);
+  };
+  const path = `/jobs/${encodeURIComponent(jobId)}`;
+  let current: { job: JSONObject };
+  for (let retry = 0; ; retry++) {
+    try {
+      current = await api.request<{ job: JSONObject }>('GET', path, { authenticated: true });
+      break;
+    } catch (error) {
+      if (!(error instanceof APIError) || error.status !== 404 || retry >= 8) throw error;
+      await delay(250);
+    }
+  }
+  if (terminal(current.job.status)) {
+    printUpdate({
+      type: 'job_update',
+      jobId,
+      previousStatus: current.job.status,
+      newStatus: current.job.status,
+      terminal: true,
+    });
     return current.job;
   }
 
-  const { ticket } = await client(runtime).request<{ ticket: string }>(
+  const { ticket } = await api.request<{ ticket: string }>(
     'POST',
     `/jobs/${encodeURIComponent(jobId)}/watch-ticket`,
     { authenticated: true },
@@ -274,18 +288,15 @@ async function watchJob(
     socket.on('message', (raw) => {
       const message = JSON.parse(raw.toString()) as JSONObject;
       if (message.type === 'subscribed') {
-        client(runtime)
+        api
           .request<{ job: JSONObject }>('GET', `/jobs/${encodeURIComponent(jobId)}`, {
             authenticated: true,
           })
           .then(({ job }) => {
-            if (
-              socket.readyState === WebSocket.OPEN &&
-              ['SUCCESS', 'FAILED', 'DEAD', 'CANCELLED'].includes(String(job.status))
-            ) {
+            if (socket.readyState === WebSocket.OPEN && terminal(job.status)) {
               if (timer) clearTimeout(timer);
               const update = { type: 'job_update', jobId, newStatus: job.status };
-              process.stdout.write(`${JSON.stringify(update)}\n`);
+              printUpdate(update);
               resolve(update);
               socket.close();
             }
@@ -296,8 +307,8 @@ async function watchJob(
           });
         return;
       }
-      process.stdout.write(`${JSON.stringify(message)}\n`);
-      if (['SUCCESS', 'FAILED', 'DEAD', 'CANCELLED'].includes(String(message.newStatus))) {
+      printUpdate(message);
+      if (terminal(message.newStatus)) {
         if (timer) clearTimeout(timer);
         socket.close();
         resolve(message);
@@ -394,6 +405,34 @@ async function execute(args: ParsedArgs): Promise<void> {
   const config = await loadConfig();
   const runtime = resolveRuntimeConfig(config, globals);
   let result: unknown;
+  const aliases: Record<string, string> = {
+    submit: 'submit',
+    jobs: 'list',
+    status: 'get',
+    watch: 'watch',
+  };
+  const alias = Object.hasOwn(aliases, command) ? aliases[command] : undefined;
+  if (alias) {
+    result = await handleJob(
+      { ...args, positionals: ['job', alias, ...args.positionals.slice(1)] },
+      runtime,
+      true,
+    );
+    if (alias === 'submit' && process.stdout.isTTY && !globals.json && !globals.quiet) {
+      const { job, deduplicated } = result as {
+        job: { id: string; type: string };
+        deduplicated?: boolean;
+      };
+      process.stdout.write(
+        `${deduplicated ? 'Existing' : 'Submitted'} ${job.type} job ${job.id}\n`,
+      );
+      const launcher = process.env.TASKQUEUE_CLI_LAUNCHER || 'tq';
+      process.stdout.write(`Follow it with ${launcher} watch ${job.id}\n`);
+    } else if (alias !== 'watch') {
+      printResult(result, globals);
+    }
+    return;
+  }
 
   switch (command) {
     case 'config':
@@ -408,8 +447,9 @@ async function execute(args: ParsedArgs): Promise<void> {
     case 'job':
       result = await handleJob(args, runtime);
       break;
+    case 'stats':
     case 'queue':
-      if (requirePositional(args, 1, 'queue action') !== 'stats') {
+      if (command === 'queue' && requirePositional(args, 1, 'queue action') !== 'stats') {
         throw new Error('Unknown queue action');
       }
       result = (await client(runtime).request<{ queues: JSONObject[] }>('GET', '/queues/stats'))
@@ -452,8 +492,10 @@ function exitCode(error: unknown): number {
   return 1;
 }
 
-execute(parseArgs(process.argv.slice(2))).catch((error) => {
-  const message = error instanceof Error ? error.message : String(error);
-  process.stderr.write(`taskqueue: ${message}\n`);
-  process.exitCode = exitCode(error);
-});
+Promise.resolve()
+  .then(() => execute(parseArgs(process.argv.slice(2))))
+  .catch((error) => {
+    const message = error instanceof Error ? error.message : String(error);
+    process.stderr.write(`taskqueue: ${message}\n`);
+    process.exitCode = exitCode(error);
+  });

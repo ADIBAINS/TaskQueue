@@ -1,4 +1,5 @@
-const commands = 'auth config profile job queue cron dlq health completion help version';
+const commands =
+  'submit jobs status watch stats auth config profile job queue cron dlq health completion help version';
 
 export function completionScript(shell: string): string {
   if (shell === 'bash') {

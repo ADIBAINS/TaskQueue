@@ -2,6 +2,16 @@ import type { OptionValue, ParsedArgs } from './types.js';
 
 const VALUE_OPTIONS = new Set([
   'api-url',
+  'width',
+  'url',
+  'to',
+  'subject',
+  'query',
+  'operation',
+  'height',
+  'format',
+  'dataset',
+  'body',
   'client',
   'expires-in',
   'idempotency-key',
@@ -67,13 +77,14 @@ export function parseArgs(argv: string[]): ParsedArgs {
     }
 
     if (arg.startsWith('--')) {
-      const [rawName, inlineValue] = arg.slice(2).split('=', 2);
-      const name = rawName!;
+      const separator = arg.indexOf('=');
+      const name = separator === -1 ? arg.slice(2) : arg.slice(2, separator);
+      const inlineValue = separator === -1 ? undefined : arg.slice(separator + 1);
       if (inlineValue !== undefined) {
         addOption(options, name, inlineValue);
       } else if (VALUE_OPTIONS.has(name)) {
         const next = argv[index + 1];
-        if (!next || next.startsWith('-')) {
+        if (!next || (next.startsWith('-') && next !== '-')) {
           throw new Error(`Option --${name} requires a value`);
         }
         addOption(options, name, next);
@@ -94,7 +105,7 @@ export function parseArgs(argv: string[]): ParsedArgs {
         const name = SHORT_ALIASES[flags] || flags;
         if (VALUE_OPTIONS.has(name)) {
           const next = argv[index + 1];
-          if (!next || next.startsWith('-')) {
+          if (!next || (next.startsWith('-') && next !== '-')) {
             throw new Error(`Option -${flags} requires a value`);
           }
           addOption(options, name, next);

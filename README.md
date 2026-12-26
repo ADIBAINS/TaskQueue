@@ -50,6 +50,29 @@ stack, press Ctrl+C and run `docker compose down`.
 
 ## Usage
 
+Open the [TaskQueue console](http://localhost:3000/console/) to submit email, image,
+or data jobs and view recent state changes. Supply a bearer token for an authenticated
+deployment. For a local development session, start the services with
+`TASKQUEUE_LOCAL_CONSOLE=1 pnpm start`. This binds the gateway to `127.0.0.1` and
+lets local processes obtain a 15-minute token. Use it only on a trusted development
+machine. Production mode disables local sign-in.
+
+From the repository root, run `./tq submit` to enter a job interactively.
+For repeatable commands, pass fields directly without writing JSON.
+
+```bash
+./tq submit email --to hello@example.com --subject "Hello" --body "Test message"
+./tq submit data --operation validate
+./tq submit data --operation export --limit 500
+./tq jobs
+./tq status <job-id>
+./tq watch <job-id>
+./tq stats
+```
+
+The CLI uses the local session when the gateway enables `TASKQUEUE_LOCAL_CONSOLE=1`.
+Remote profiles use a bearer token. The longer `job` commands and JSON output remain available.
+
 Open a second terminal in the repository root. The CLI signs a local development token
 with the same secret the gateway uses. The health command checks the gateway process.
 

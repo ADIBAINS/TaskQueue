@@ -1,0 +1,20 @@
+:root {
+  --color-paper: #f4f6fa;
+  --color-panel: #fff;
+  --color-ink: #16223a;
+  --color-muted: #53627a;
+  --color-line: #dce2ed;
+  --color-accent: #1e4acc;
+  --color-accent-hover: #1439a5;
+  --color-accent-soft: #eaf0ff;
+  --color-positive: #186445;
+  --color-positive-soft: #e7f6ee;
+  --color-negative: #a12b38;
+  --color-negative-soft: #ffedf0;
+  --color-warning: #855305;
+  --color-warning-soft: #fff3d9;
+  --font-body: Inter, system-ui, sans-serif;
+  --font-mono: 'IBM Plex Mono', ui-monospace, monospace;
+  --radius-control: 6px;
+  --radius-panel: 12px;
+}

@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light" />
+    <title>Submit a job · TaskQueue</title>
+    <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+    <link rel="stylesheet" href="./console.css" />
+    <script type="module" src="./console.js"></script>
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="shell topbar-inner">
+        <div class="brand"><img src="./favicon.svg" alt="" width="28" height="28" />TaskQueue</div>
+        <div class="connection">
+          <span id="connection-dot"></span><span id="connection-label">Connecting</span>
+        </div>
+      </div>
+    </header>
+    <main class="shell">
+      <div class="page-heading">
+        <h1>Submit a job</h1>
+        <p>Queue a task and track it through completion.</p>
+      </div>
+      <form id="auth-form" class="auth-form" hidden>
+        <label
+          >API access token
+          <input
+            id="token"
+            type="password"
+            required
+            autocomplete="off"
+            spellcheck="false"
+            placeholder="Paste your bearer token"
+          />
+        </label>
+        <button type="submit" class="secondary">Connect</button>
+        <p id="auth-message" role="status" hidden></p>
+      </form>
+      <div class="workspace">
+        <section class="panel composer" aria-labelledby="composer-title">
+          <div class="panel-title">
+            <h2 id="composer-title">Job configuration</h2>
+          </div>
+          <form id="job-form">
+            <fieldset class="job-type">
+              <legend>Job type</legend>
+              <div class="type-options">
+                <label
+                  ><input type="radio" name="type" value="email" checked /><span>Email</span></label
+                >
+                <label><input type="radio" name="type" value="image" /><span>Image</span></label>
+                <label><input type="radio" name="type" value="data" /><span>Data</span></label>
+              </div>
+            </fieldset>
+            <fieldset class="fields" data-type="email" aria-label="Email fields">
+              <label
+                >Recipient <input name="to" type="email" required placeholder="name@example.com"
+              /></label>
+              <label>Subject <input name="subject" required placeholder="Report is ready" /></label>
+              <label
+                >Message <textarea name="body" rows="3" placeholder="Write a message"></textarea>
+              </label>
+            </fieldset>
+            <fieldset class="fields" data-type="image" aria-label="Image fields" hidden disabled>
+              <label
+                >Image URL
+                <input name="url" type="url" required placeholder="https://example.com/image.png"
+              /></label>
+              <div class="pair">
+                <label
+                  >Width <input name="width" type="number" min="1" max="10000" value="800" required
+                /></label>
+                <label
+                  >Height
+                  <input name="height" type="number" min="1" max="10000" value="600" required
+                /></label>
+              </div>
+              <label
+                >Format
+                <select name="format">
+                  <option value="jpeg">JPEG</option>
+                  <option value="png">PNG</option>
+                  <option value="webp">WebP</option>
+                  <option value="avif">AVIF</option>
+                </select></label
+              >
+            </fieldset>
+            <fieldset class="fields" data-type="data" aria-label="Data fields" hidden disabled>
+              <label
+                >Operation
+                <select name="operation">
+                  <option value="validate">Validate</option>
+                  <option value="aggregate">Aggregate</option>
+                  <option value="transform">Transform</option>
+                  <option value="export">Export</option>
+                  <option value="cleanup">Cleanup</option>
+                </select>
+              </label>
+              <label id="dataset-label" hidden
+                >Dataset <input name="dataset" placeholder="events"
+              /></label>
+              <label id="query-label" hidden
+                >Query <textarea name="query" rows="2" placeholder="Transform query"></textarea>
+              </label>
+              <label id="limit-label" hidden
+                >Row limit <input name="limit" type="number" min="1" placeholder="10000"
+              /></label>
+            </fieldset>
+            <details class="advanced">
+              <summary>Scheduling &amp; retries</summary>
+              <div class="fields advanced-fields">
+                <div class="pair">
+                  <label
+                    >Priority
+                    <select name="priority">
+                      <option value="1">1 · Highest</option>
+                      <option value="2">2 · High</option>
+                      <option value="3" selected>3 · Normal</option>
+                      <option value="4">4 · Low</option>
+                      <option value="5">5 · Lowest</option>
+                    </select>
+                  </label>
+                  <label
+                    >Max retries
+                    <input name="maxRetries" type="number" min="0" max="100" value="3" required
+                  /></label>
+                </div>
+                <label
+                  >Run at <input name="scheduledAt" type="datetime-local" /><small
+                    >Leave empty to run as soon as a worker is available.</small
+                  ></label
+                >
+              </div>
+            </details>
+            <p class="form-message" id="form-message" role="status" hidden></p>
+            <div class="form-footer">
+              <button id="submit-button" class="primary" type="submit" disabled>
+                Submit job <span aria-hidden="true">↗</span>
+              </button>
+              <small>Demo workers simulate execution.</small>
+            </div>
+          </form>
+        </section>
+        <section class="panel activity" aria-labelledby="activity-title">
+          <div class="panel-title">
+            <h2 id="activity-title">Recent jobs</h2>
+            <button id="refresh" class="secondary" type="button" disabled>Refresh</button>
+          </div>
+          <p id="activity-message" class="empty" role="status">Connecting to TaskQueue…</p>
+          <ul id="job-list" class="job-list" aria-label="Recent jobs"></ul>
+        </section>
+      </div>
+    </main>
+  </body>
+</html>

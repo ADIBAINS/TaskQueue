@@ -7,7 +7,14 @@ Usage:
   taskqueue [global options] <command> <subcommand> [options]
   tq [global options] <command> <subcommand> [options]
 
-Commands:
+Quick commands:
+  submit [type]                 Submit with prompts or job fields
+  jobs                          Show the 10 most recent jobs
+  status <id>                   Check a job
+  watch <id>                    Follow a job until it finishes
+  stats                         Show queue statistics
+
+Advanced commands:
   auth login|token|logout       Manage API authentication
   config get|set|unset|list     Manage profiles and endpoints
   profile list|use|delete       Manage configuration profiles
@@ -30,16 +37,34 @@ Global options:
   --version, -v                 Show version
 
 Examples:
-  taskqueue auth login --secret "$JWT_SECRET"
-  taskqueue job submit email --payload-file email.json --priority 1
-  taskqueue job get <job-id> --json
-  taskqueue job watch <job-id>
+  taskqueue submit
+  taskqueue submit email --to hello@example.com --subject "Hello" --body "Test message"
+  taskqueue submit data --operation validate
+  taskqueue jobs --limit 5
+  taskqueue status <job-id> --json
   taskqueue cron create nightly "0 2 * * *" data --payload '{"operation":"cleanup"}'
 `;
 }
 
 export function commandHelp(command: string): string {
   const sections: Record<string, string> = {
+    submit: `Usage:
+  taskqueue submit
+  taskqueue submit email --to <address> --subject <text> [--body <text>]
+  taskqueue submit image --url <url> [--width <px>] [--height <px>] [--format <jpeg|png|webp|avif>]
+  taskqueue submit data --operation <validate|aggregate|transform|export|cleanup>
+      [--dataset <name>] [--query <text>] [--limit <rows> for export]
+  taskqueue submit <type> --payload-file <path|->
+
+Options:
+  --priority 1-5   Default 3
+  --max-retries n  Default 3
+  --schedule ISO_DATE
+`,
+    jobs: 'Usage:\n  taskqueue jobs [--type email|image|data] [--status STATUS] [--limit 10]',
+    status: 'Usage:\n  taskqueue status <job-id> [--json]',
+    watch: 'Usage:\n  taskqueue watch <job-id> [--timeout seconds]',
+    stats: 'Usage:\n  taskqueue stats',
     auth: `Usage:
   taskqueue auth login --secret <secret> [--client cli] [--expires-in 24h]
   taskqueue auth token <jwt>

@@ -11,14 +11,38 @@ export class APIError extends Error {
 export class APIClient {
   constructor(
     private readonly baseUrl: string,
-    private readonly token?: string,
+    private token?: string,
   ) {}
+
+  private async localToken(): Promise<string | undefined> {
+    const url = new URL(this.baseUrl);
+    if (
+      url.protocol !== 'http:' ||
+      !['localhost', '127.0.0.1'].includes(url.hostname) ||
+      url.pathname !== '/' ||
+      url.username ||
+      url.password ||
+      url.search ||
+      url.hash
+    )
+      return undefined;
+    const response = await fetch(`${url.origin}/console/local-session`, {
+      method: 'POST',
+      headers: { Origin: url.origin },
+      redirect: 'error',
+      signal: AbortSignal.timeout(5000),
+    }).catch(() => undefined);
+    if (!response?.ok) return undefined;
+    const data = (await response.json().catch(() => undefined)) as { token?: unknown } | undefined;
+    return typeof data?.token === 'string' ? data.token : undefined;
+  }
 
   async request<T>(
     method: string,
     path: string,
     options: { body?: unknown; authenticated?: boolean } = {},
   ): Promise<T> {
+    if (options.authenticated) this.token ??= await this.localToken();
     if (options.authenticated && !this.token) {
       throw new Error(
         'Authentication required. Set TASKQUEUE_TOKEN or run `taskqueue auth login --secret ...`.',

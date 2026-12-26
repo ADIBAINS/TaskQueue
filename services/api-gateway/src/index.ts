@@ -1,3 +1,5 @@
+import { consoleRouter, localConsoleEnabled } from './console-router';
+import jwt from 'jsonwebtoken';
 import express from 'express';
 import helmet from 'helmet';
 import cors from 'cors';
@@ -87,6 +89,9 @@ export async function startAPIGateway(config: APIGatewayConfig): Promise<void> {
     log.info({ method: req.method, path: req.path }, 'Request');
     next();
   });
+
+  const localConsole = localConsoleEnabled();
+  app.use('/console', consoleRouter(config.jwtSecret, localConsole));
 
   /**
    * POST /jobs - Submit a new job
@@ -626,9 +631,9 @@ export async function startAPIGateway(config: APIGatewayConfig): Promise<void> {
     });
   });
 
-  app.listen(config.port, () => {
-    log.info({ port: config.port }, 'API Gateway listening');
-  });
+  const onListening = () => log.info({ port: config.port }, 'API Gateway listening');
+  if (localConsole) app.listen(config.port, '127.0.0.1', onListening);
+  else app.listen(config.port, onListening);
 }
 
 function authenticate(secret: string): express.RequestHandler {
@@ -641,7 +646,6 @@ function authenticate(secret: string): express.RequestHandler {
 
     const token = authHeader.replace('Bearer ', '');
     try {
-      const jwt = require('jsonwebtoken');
       jwt.verify(token, secret);
       next();
     } catch {

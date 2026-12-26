@@ -20,6 +20,12 @@ describe('CLI argument parser', () => {
     expect(getBoolean(args, 'quiet')).toBe(true);
   });
 
+  it('keeps equals signs in inline values and accepts stdin as a payload file', () => {
+    const args = parseArgs(['submit', 'email', '--subject=one=two', '--payload-file', '-']);
+    expect(getString(args, 'subject')).toBe('one=two');
+    expect(getString(args, 'payload-file')).toBe('-');
+  });
+
   it('rejects missing option values', () => {
     expect(() => parseArgs(['job', 'submit', 'email', '--payload-file'])).toThrow(
       'requires a value',
