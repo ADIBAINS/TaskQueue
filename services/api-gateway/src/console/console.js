@@ -5,6 +5,49 @@ const submitButton = find('#submit-button');
 const refreshButton = find('#refresh');
 const activityMessage = find('#activity-message');
 const typeLabels = { email: 'Email', image: 'Image', data: 'Data' };
+const statusLabels = {
+  PENDING: 'Pending',
+  QUEUED: 'Queued',
+  RUNNING: 'Running',
+  SCHEDULED: 'Scheduled',
+  SUCCESS: 'Completed',
+  FAILED: 'Retrying',
+  DEAD: 'Failed',
+  CANCELLED: 'Canceled',
+};
+const tools = {
+  kit: [
+    'Build a PWA kit',
+    'Generate app icons, a manifest, and an offline fallback for your web app.',
+    'Build PWA kit',
+    'ZIP available for 24 hours',
+  ],
+  image: [
+    'Resize an image',
+    'Fit an image within your dimensions and convert it to another format.',
+    'Resize image',
+    'Image available for 24 hours',
+  ],
+  data: [
+    'Clean a CSV',
+    'Trim whitespace, catch rows with the wrong number of columns, and download a validation report.',
+    'Clean CSV',
+    'ZIP available for 24 hours',
+  ],
+  email: ['Send an email', 'Queue a plain-text email for SMTP delivery.', 'Queue email', ''],
+};
+const active = (job) => !['SUCCESS', 'DEAD', 'CANCELLED'].includes(job.status);
+const fileType = (job) => {
+  if (job.type === 'data' && job.payload?.operation === 'clean-csv') return 'zip';
+  if (job.type === 'image' && job.payload?.uploadId) return job.payload.format;
+};
+const jobName = (job) => {
+  if (job.type === 'data' && fileType(job)) return 'CSV cleanup';
+  if (job.type === 'image' && fileType(job) === 'zip') return job.payload.appName + ' · PWA kit';
+  if (job.type === 'image' && fileType(job)) return 'Image · ' + job.payload.format.toUpperCase();
+  if (job.type === 'email' && job.payload?.delivery === 'smtp') return job.payload.subject;
+  return (typeLabels[job.type] || job.type) + ' demo';
+};
 
 let token;
 let unavailable = false;
@@ -15,8 +58,11 @@ let sending = false;
 let pendingSubmission;
 let latestJob;
 let renderedJobs;
+let recentJobs = [];
+let capabilities;
 
 const source = find('#source');
+const csvSource = find('#csv-source');
 const preview = find('#preview');
 const theme = jobForm.elements.color;
 let bitmap;
@@ -74,7 +120,10 @@ source.addEventListener('change', async () => {
   bitmap = undefined;
   const file = source.files[0];
   source.setCustomValidity('');
-  if (!file) return;
+  if (!file) {
+    updateFields();
+    return;
+  }
   try {
     if (file.size > 8 * 1024 * 1024) throw new Error('Choose a file under 8 MB.');
     const decoded = await createImageBitmap(file);
@@ -95,7 +144,14 @@ source.addEventListener('change', async () => {
     );
     source.reportValidity();
   }
-  paintPreview();
+  updateFields();
+});
+csvSource.addEventListener('change', () => {
+  const file = csvSource.files[0];
+  csvSource.setCustomValidity(
+    file && (!file.size || file.size > 2 * 1024 * 1024) ? 'Choose a nonempty CSV up to 2 MB.' : '',
+  );
+  updateFields();
 });
 
 async function download(job, button) {
@@ -105,8 +161,8 @@ async function download(job, button) {
     const file = await api(`/jobs/${job.id}/download`, {}, true);
     const link = document.createElement('a');
     link.href = URL.createObjectURL(file);
-    const name = job.payload.appName || 'image';
-    link.download = `${String(name).replace(/[^a-z0-9_-]/gi, '-')}-${job.id.slice(0, 8)}.${job.payload.format}`;
+    const name = job.payload.appName || (job.type === 'data' ? 'cleaned-csv' : 'image');
+    link.download = `${String(name).replace(/[^a-z0-9_-]/gi, '-')}-${job.id.slice(0, 8)}.${fileType(job)}`;
     link.click();
     setTimeout(() => URL.revokeObjectURL(link.href), 60000);
   } catch (error) {
@@ -133,7 +189,8 @@ function updateConnection() {
         : 'Connected'
       : 'Sign in';
   authForm.hidden = Boolean(token) || !online;
-  submitButton.disabled = !token || sending || !online;
+  const needsMail = jobForm.elements.type.value === 'email' && !capabilities?.email;
+  submitButton.disabled = !token || sending || !online || needsMail;
   find('#offline').hidden = online;
   refreshButton.disabled = !token || refreshing || !online;
 }
@@ -172,7 +229,9 @@ async function api(path, options = {}, binary = false) {
     token = undefined;
     localSession = false;
     latestJob = undefined;
-    renderJobs([]);
+    find('#job-details').close();
+    recentJobs = [];
+    renderJobs();
     updateConnection();
     setMessage(find('#auth-message'), 'Enter a valid API access token.');
     throw error;
@@ -194,32 +253,36 @@ function updateFields() {
     fieldset.disabled = fieldset.hidden;
   }
 
-  const real = type === 'kit' || type === 'image';
-  find('#upload').hidden = find('#upload').disabled = !real;
+  const image = type === 'kit' || type === 'image';
+  find('#upload').hidden = find('#upload').disabled = !image;
   find('#quality-label').hidden = jobForm.elements.quality.disabled =
     jobForm.elements.format.value === 'png';
   find('#file-label').textContent =
     source.files[0]?.name || (type === 'kit' ? 'Choose a logo' : 'Choose an image');
-  find('#job-note').textContent = real
-    ? 'Files available for 24 hours'
-    : 'Simulated job · No external delivery';
-  submitButton.textContent =
-    type === 'kit' ? 'Build PWA kit' : real ? 'Resize image' : 'Submit demo job';
+  find('#csv-label').textContent = csvSource.files[0]?.name || 'Choose a CSV file';
+  const [title, description, action, note] = tools[type];
+  find('#tool-title').textContent = title;
+  find('#tool-description').textContent = description;
+  find('#job-note').textContent = note;
+  submitButton.textContent = action;
+  find('#schedule-note').textContent =
+    type === 'email'
+      ? 'Leave empty to send as soon as a worker is available.'
+      : 'Uploaded files can be scheduled up to 59 minutes ahead.';
+  find('#email-note').textContent = capabilities?.localInbox
+    ? 'Messages are captured in the test inbox. Use any test address.'
+    : capabilities?.email
+      ? 'The configured SMTP server will deliver this message.'
+      : 'Start with ./tq studio for a local test inbox, or configure SMTP on the server.';
+  find('#inbox').hidden = !capabilities?.localInbox;
   paintPreview();
-  const operation = jobForm.elements.operation.value;
-  const visible = {
-    dataset: ['aggregate', 'transform'].includes(operation),
-    query: operation === 'transform',
-    limit: operation === 'export',
-  };
-  for (const [name, show] of Object.entries(visible)) {
-    find(`#${name}-label`).hidden = !show;
-    jobForm.elements[name].disabled = !show;
-    jobForm.elements[name].required = show && name !== 'limit';
-  }
+  updateConnection();
 }
 
-jobForm.addEventListener('change', updateFields);
+jobForm.addEventListener('change', (event) => {
+  if (event.target.name === 'type') setMessage(find('#form-message'), '');
+  updateFields();
+});
 jobForm.addEventListener(
   'invalid',
   (event) => {
@@ -242,6 +305,12 @@ function submission() {
         : trimmed;
   }
   if (type === 'kit') payload.format = 'zip';
+  if (type === 'email') payload.delivery = 'smtp';
+  if (type === 'data') {
+    payload.operation = 'clean-csv';
+    payload.delimiter = values.delimiter === 'tab' ? '\t' : values.delimiter;
+    payload.deduplicate = values.deduplicate === 'on';
+  }
   return {
     type: type === 'kit' ? 'image' : type,
     priority: Number(priority),
@@ -251,14 +320,73 @@ function submission() {
   };
 }
 
-function renderJobs(jobs) {
+const dialog = find('#job-details');
+const date = (value) => (value ? new Date(value).toLocaleString() : '—');
+
+function showDetails(job) {
+  const { id, status, priority } = job;
+  find('#detail-title').textContent = jobName(job);
+  const fields = {
+    'Job ID': id,
+    Status: statusLabels[status] || status,
+    Priority: priority,
+    Retries: `${job.retryCount ?? job.retry_count ?? 0} / ${job.maxRetries ?? job.max_retries ?? 3}`,
+    Submitted: date(job.createdAt ?? job.created_at),
+    Scheduled: date(job.scheduledAt ?? job.scheduled_at),
+    Started: date(job.startedAt ?? job.started_at),
+    Finished: date(job.completedAt ?? job.completed_at ?? job.failedAt ?? job.failed_at),
+  };
+  const error = job.errorMessage ?? job.error_message;
+  if (error) fields['Last error'] = error;
+  find('#detail-fields').replaceChildren(
+    ...Object.entries(fields).flatMap(([label, value]) => {
+      const term = document.createElement('dt');
+      const detail = document.createElement('dd');
+      term.textContent = label;
+      detail.textContent = value;
+      return [term, detail];
+    }),
+  );
+  const copy = find('#copy-id');
+  copy.textContent = 'Copy job ID';
+  copy.onclick = async () => {
+    try {
+      await navigator.clipboard.writeText(id);
+      copy.textContent = 'Copied';
+    } catch {
+      copy.textContent = 'Copy the ID from the details above';
+    }
+  };
+  dialog.showModal();
+}
+
+function renderJobs() {
+  const type = find('#filter-type').value;
+  const status = find('#filter-status').value;
+  const jobs = recentJobs.filter(
+    (job) =>
+      (!type || type === job.type) &&
+      (!status || (status === 'active' ? active(job) : status === job.status)),
+  );
+  find('#active-count').textContent = token ? recentJobs.filter(active).length : '—';
+  find('#complete-count').textContent = token
+    ? recentJobs.filter((job) => job.status === 'SUCCESS').length
+    : '—';
+  find('#failed-count').textContent = token
+    ? recentJobs.filter((job) => job.status === 'DEAD').length
+    : '—';
+  if (token) {
+    setMessage(
+      activityMessage,
+      jobs.length
+        ? ''
+        : recentJobs.length
+          ? 'No jobs match these filters.'
+          : 'Submitted jobs will appear here.',
+    );
+  }
   const signature = JSON.stringify(
-    jobs.map(({ id, type, status, createdAt, created_at }) => [
-      id,
-      type,
-      status,
-      createdAt ?? created_at,
-    ]),
+    jobs.map((job) => [job.id, job.status, job.retryCount ?? job.retry_count, jobName(job)]),
   );
   if (signature === renderedJobs) return;
   renderedJobs = signature;
@@ -267,74 +395,48 @@ function renderJobs(jobs) {
   for (const job of jobs) {
     const row = document.createElement('li');
     const identity = document.createElement('div');
-    const label = document.createElement('span');
-    label.className = 'job-type-label';
-    const file = job.type === 'image' && job.payload?.uploadId;
-    label.textContent = file
-      ? job.payload.format === 'zip'
-        ? job.payload.appName + ' · PWA kit'
-        : 'Image · ' + String(job.payload.format).toUpperCase()
-      : (typeLabels[job.type] ?? job.type);
-    const meta = document.createElement('div');
+    const label = document.createElement('button');
+    label.className = 'job-id';
+    label.type = 'button';
+    label.textContent = jobName(job);
+    label.onclick = () => showDetails(job);
+    const meta = document.createElement('small');
     meta.className = 'job-meta';
-    const id = document.createElement('button');
-    id.className = 'job-id';
-    id.type = 'button';
-    id.textContent = job.id.slice(0, 8);
-    id.title = `Copy job ID ${job.id}`;
-    id.setAttribute('aria-label', id.title);
-    id.addEventListener('click', async () => {
-      try {
-        await navigator.clipboard.writeText(job.id);
-        setMessage(find('#form-message'), `Copied job ID ${job.id}`);
-      } catch {
-        setMessage(find('#form-message'), `Job ID ${job.id}`);
-      }
-    });
-    const time = document.createElement('small');
-    const createdAt = job.createdAt ?? job.created_at;
-    if (createdAt) {
-      time.textContent = new Date(createdAt).toLocaleTimeString([], {
-        hour: '2-digit',
-        minute: '2-digit',
-      });
-    }
-    meta.append(id, time);
+    meta.textContent = `${job.id.slice(0, 8)} · ${date(job.createdAt ?? job.created_at)}`;
     identity.append(label, meta);
     const status = document.createElement('span');
     status.className = 'job-status';
     status.dataset.status = job.status;
-    status.textContent = job.status;
+    status.textContent = statusLabels[job.status] || job.status;
     row.append(identity, status);
-    if (file && job.status === 'SUCCESS') {
+    if (fileType(job) && job.status === 'SUCCESS') {
       const button = document.createElement('button');
       button.className = 'download';
+      button.type = 'button';
       button.textContent = 'Download';
+      button.setAttribute('aria-label', 'Download ' + jobName(job));
       button.onclick = () => download(job, button);
       row.append(button);
-    }
-    if (file && job.status === 'DEAD') {
-      const reason = document.createElement('small');
-      reason.textContent = job.error_message || 'Processing failed. Check your source file.';
-      row.append(reason);
     }
     list.append(row);
   }
 }
+find('#filter-type').addEventListener('change', renderJobs);
+find('#filter-status').addEventListener('change', renderJobs);
 
 async function refreshJobs() {
   if (!token || refreshing) return;
   refreshing = true;
   updateConnection();
   try {
-    const { jobs } = await api('/jobs?limit=10');
+    const { jobs } = await api('/jobs?limit=30');
     // Bridge the delay before the submitted job reaches the database.
     if (latestJob) {
       if (jobs.some((job) => job.id === latestJob.id)) latestJob = undefined;
       else jobs.unshift(latestJob);
     }
-    renderJobs(jobs.slice(0, 10));
-    setMessage(activityMessage, jobs.length ? '' : 'Submitted jobs will appear here.');
+    recentJobs = jobs.slice(0, 30);
+    renderJobs();
   } catch (error) {
     if (latestJob && error.status === 501) {
       const submitted = latestJob;
@@ -348,7 +450,8 @@ async function refreshJobs() {
         }
       }
       if (!latestJob) return;
-      renderJobs([latestJob]);
+      recentJobs = [latestJob];
+      renderJobs();
       setMessage(activityMessage, 'Showing the latest submission from this page.');
     } else {
       setMessage(activityMessage, error.message);
@@ -370,21 +473,27 @@ authForm.addEventListener('submit', (event) => {
 
 jobForm.addEventListener('submit', async (event) => {
   event.preventDefault();
-  if (!token || sending) return;
+  if (submitButton.disabled) return;
   sending = true;
   updateConnection();
   setMessage(find('#form-message'), '');
   try {
     const payload = submission();
-    if (payload.type === 'image') {
-      const file = source.files[0];
-      if (!file || !bitmap) throw new Error('Wait for the image preview before submitting.');
+    if (payload.type !== 'email') {
+      const isCsv = payload.type === 'data';
+      const file = isCsv ? csvSource.files[0] : source.files[0];
+      if (!file) throw new Error('Choose a source file.');
+      if (!isCsv && !bitmap) throw new Error('Wait for the image preview before submitting.');
       const runAt = payload.scheduledAt ? Date.parse(payload.scheduledAt) : Date.now();
       if (runAt - Date.now() > 59 * 60000)
-        throw new Error('Schedule uploaded images within 59 minutes.');
+        throw new Error('Schedule uploaded files within 59 minutes.');
       if (upload?.file !== file || Math.max(runAt, Date.now()) - upload.time > 59 * 60000) {
-        setMessage(find('#form-message'), 'Uploading image…');
-        const { uploadId } = await api('/uploads', { method: 'POST', body: file });
+        setMessage(find('#form-message'), 'Uploading file…');
+        const { uploadId } = await api(isCsv ? '/uploads/csv' : '/uploads', {
+          method: 'POST',
+          body: file,
+          ...(isCsv && { headers: { 'Content-Type': 'text/csv' } }),
+        });
         upload = { file, uploadId, time: Date.now() };
       }
       payload.payload.uploadId = upload.uploadId;
@@ -420,6 +529,11 @@ async function connect() {
   connecting = true;
   try {
     if (!token) await getLocalToken();
+    if (!capabilities) {
+      const response = await fetch('./capabilities', { signal: AbortSignal.timeout(5000) });
+      capabilities = response.ok ? await response.json() : {};
+      updateFields();
+    }
     unavailable = false;
     if (token) await refreshJobs();
     else setMessage(activityMessage, 'Connect to view recent jobs.');

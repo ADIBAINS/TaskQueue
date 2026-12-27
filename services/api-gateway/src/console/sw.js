@@ -1,5 +1,5 @@
 // Only public application assets belong here. Never cache API responses or files.
-const version = 'taskqueue-shell-v1';
+const version = 'taskqueue-shell-v2';
 const assets = [
   './',
   './console.css',

@@ -7,12 +7,11 @@
       content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content"
     />
     <meta name="color-scheme" content="light" />
+    <meta name="theme-color" content="#142032" />
     <title>TaskQueue Studio</title>
-    <meta name="theme-color" content="#ffffff" />
     <link rel="manifest" href="./manifest.webmanifest" />
     <link rel="apple-touch-icon" href="./icon-180.png" />
     <link rel="icon" type="image/png" sizes="32x32" href="./favicon-32.png" />
-    <link rel="icon" type="image/png" sizes="192x192" href="./icon-192.png" />
     <link rel="icon" type="image/svg+xml" sizes="any" href="./favicon.svg?v=round" />
     <link rel="stylesheet" href="./console.css" />
     <script type="module" src="./console.js"></script>
@@ -21,182 +20,283 @@
     <header class="topbar">
       <div class="shell topbar-inner">
         <div class="brand">
-          <img src="./favicon.svg?v=round" alt="" width="28" height="28" />TaskQueue
+          <img src="./favicon.svg?v=round" alt="" width="32" height="32" /><span
+            >TaskQueue <b>Studio</b></span
+          >
         </div>
-        <button id="install" class="secondary" hidden>Install app</button>
-        <div class="connection">
-          <span id="connection-dot"></span><span id="connection-label">Connecting</span>
+        <div class="session">
+          <button id="install" type="button" class="secondary" hidden>Install app</button>
+          <span class="connection"
+            ><span id="connection-dot"></span><span id="connection-label">Connecting</span></span
+          >
         </div>
       </div>
     </header>
     <main class="shell">
       <div class="page-heading">
-        <h1>Project studio</h1>
-        <p>Build an install kit for your web app or resize an image.</p>
-        <p id="offline" role="status" hidden>Offline. Reconnect to run jobs and download files.</p>
+        <div>
+          <h1>Project workspace</h1>
+          <p>Build, convert, clean, and send with background jobs.</p>
+        </div>
+        <a id="inbox" hidden href="http://127.0.0.1:8025/" target="_blank" rel="noopener noreferrer"
+          >Open test inbox <span aria-hidden="true">↗</span></a
+        >
       </div>
+      <p id="offline" class="banner" role="status" hidden>
+        Offline. Reconnect to run jobs and download files.
+      </p>
       <form id="auth-form" class="auth-form" hidden>
         <label
-          >API access token
-          <input
+          >API access token<input
             id="token"
             type="password"
             required
             autocomplete="off"
             spellcheck="false"
             placeholder="Paste your bearer token"
-          />
-        </label>
-        <button type="submit" class="secondary">Connect</button>
+        /></label>
+        <button type="submit" class="primary">Connect</button>
         <p id="auth-message" role="status" hidden></p>
       </form>
       <div class="workspace">
-        <section class="panel composer" aria-labelledby="composer-title">
-          <div class="panel-title">
-            <h2 id="composer-title">New job</h2>
-          </div>
+        <section class="panel composer" aria-labelledby="tool-title">
           <form id="job-form">
-            <fieldset class="job-type">
-              <legend class="sr-only">Job type</legend>
+            <fieldset class="toolset">
+              <legend class="sr-only">Choose a tool</legend>
               <div class="type-options">
                 <label
                   ><input type="radio" name="type" value="kit" checked /><span>PWA kit</span></label
                 >
                 <label><input type="radio" name="type" value="image" /><span>Resize</span></label>
+                <label><input type="radio" name="type" value="data" /><span>CSV</span></label>
                 <label><input type="radio" name="type" value="email" /><span>Email</span></label>
-                <label><input type="radio" name="type" value="data" /><span>Data</span></label>
               </div>
             </fieldset>
-
-            <fieldset class="fields" id="upload" aria-label="Source file">
-              <label class="picker">
-                <canvas id="preview" width="144" height="144" aria-hidden="true"></canvas>
-                <span
-                  ><strong id="file-label">Choose a logo</strong
-                  ><small>PNG, JPEG or WebP · Up to 8 MB</small></span
-                >
-                <input id="source" type="file" accept="image/png,image/jpeg,image/webp" required />
-              </label>
-            </fieldset>
-            <fieldset class="fields" data-type="kit" aria-label="App settings">
-              <div class="app-settings">
-                <label
-                  >App name<input
-                    name="appName"
-                    maxlength="60"
+            <div class="editor">
+              <div class="tool-heading">
+                <h2 id="tool-title">Build a PWA kit</h2>
+                <p id="tool-description">
+                  Generate app icons, a manifest, and an offline fallback for your web app.
+                </p>
+              </div>
+              <fieldset id="upload" aria-label="Image source" class="fields">
+                <label class="picker">
+                  <canvas id="preview" width="144" height="144" aria-hidden="true"></canvas>
+                  <span
+                    ><strong id="file-label">Choose a logo</strong
+                    ><small>Drop a PNG, JPEG, or WebP up to 8 MB</small></span
+                  >
+                  <input
+                    id="source"
+                    type="file"
+                    accept="image/png,image/jpeg,image/webp"
                     required
-                    placeholder="My project"
-                    pattern=".*\S.*"
-                /></label>
-                <label>Theme<input type="color" name="color" value="#254cdc" /></label>
-              </div>
-              <p class="hint">
-                Your ZIP includes four app icons, a manifest, an offline fallback and setup
-                instructions. Use a square logo for best results.
-              </p>
-            </fieldset>
-            <fieldset class="fields" data-type="email" aria-label="Email fields" hidden disabled>
-              <label
-                >Recipient <input name="to" type="email" required placeholder="name@example.com"
-              /></label>
-              <label>Subject <input name="subject" required placeholder="Report is ready" /></label>
-              <label
-                >Message <textarea name="body" rows="3" placeholder="Write a message"></textarea>
-              </label>
-            </fieldset>
-            <fieldset class="fields" data-type="image" aria-label="Image fields" hidden disabled>
-              <p class="hint">Fit within these bounds without stretching or enlarging the image.</p>
-              <div class="pair">
-                <label
-                  >Max width
-                  <input name="width" type="number" min="1" max="4096" value="800" required
-                /></label>
-                <label
-                  >Max height
-                  <input name="height" type="number" min="1" max="4096" value="600" required
-                /></label>
-              </div>
-              <div class="pair">
-                <label
-                  >Format
-                  <select name="format">
-                    <option value="jpeg">JPEG</option>
-                    <option value="png">PNG</option>
-                    <option value="webp" selected>WebP</option>
-                    <option value="avif">AVIF</option>
-                  </select></label
-                >
-                <label id="quality-label"
-                  >Quality<input type="number" name="quality" min="1" max="100" value="80" required
-                /></label>
-              </div>
-            </fieldset>
-            <fieldset class="fields" data-type="data" aria-label="Data fields" hidden disabled>
-              <label
-                >Operation
-                <select name="operation">
-                  <option value="validate">Validate</option>
-                  <option value="aggregate">Aggregate</option>
-                  <option value="transform">Transform</option>
-                  <option value="export">Export</option>
-                  <option value="cleanup">Cleanup</option>
-                </select>
-              </label>
-              <label id="dataset-label" hidden
-                >Dataset <input name="dataset" placeholder="events"
-              /></label>
-              <label id="query-label" hidden
-                >Query <textarea name="query" rows="2" placeholder="Transform query"></textarea>
-              </label>
-              <label id="limit-label" hidden
-                >Row limit <input name="limit" type="number" min="1" placeholder="10000"
-              /></label>
-            </fieldset>
-            <details class="advanced">
-              <summary>Scheduling &amp; retries</summary>
-              <div class="fields advanced-fields">
+                  />
+                </label>
+              </fieldset>
+              <fieldset class="fields" data-type="kit" aria-label="App settings">
+                <div class="app-settings">
+                  <label
+                    >App name<input
+                      name="appName"
+                      maxlength="60"
+                      required
+                      placeholder="My project"
+                      pattern=".*\S.*"
+                  /></label>
+                  <label>Theme<input type="color" name="color" value="#3053d6" /></label>
+                </div>
+              </fieldset>
+              <fieldset
+                class="fields"
+                data-type="image"
+                aria-label="Image settings"
+                hidden
+                disabled
+              >
                 <div class="pair">
                   <label
-                    >Priority
-                    <select name="priority">
-                      <option value="1">1 · Highest</option>
-                      <option value="2">2 · High</option>
-                      <option value="3" selected>3 · Normal</option>
-                      <option value="4">4 · Low</option>
-                      <option value="5">5 · Lowest</option>
-                    </select>
-                  </label>
+                    >Max width (px)<input
+                      name="width"
+                      type="number"
+                      min="1"
+                      max="4096"
+                      value="800"
+                      required
+                  /></label>
                   <label
-                    >Max retries
-                    <input name="maxRetries" type="number" min="0" max="100" value="3" required
+                    >Max height (px)<input
+                      name="height"
+                      type="number"
+                      min="1"
+                      max="4096"
+                      value="600"
+                      required
                   /></label>
                 </div>
+                <div class="pair">
+                  <label
+                    >Output format
+                    <select name="format">
+                      <option value="webp" selected>WebP</option>
+                      <option value="jpeg">JPEG</option>
+                      <option value="png">PNG</option>
+                      <option value="avif">AVIF</option>
+                    </select>
+                  </label>
+                  <label id="quality-label"
+                    >Quality<input
+                      type="number"
+                      name="quality"
+                      min="1"
+                      max="100"
+                      value="80"
+                      required
+                  /></label>
+                </div>
+              </fieldset>
+              <fieldset class="fields" data-type="data" aria-label="CSV settings" hidden disabled>
+                <label class="picker">
+                  <span class="file-mark" aria-hidden="true">CSV</span>
+                  <span
+                    ><strong id="csv-label">Choose a CSV file</strong
+                    ><small>Drop a UTF-8 file up to 2 MB</small></span
+                  >
+                  <input id="csv-source" type="file" accept=".csv,text/csv" required />
+                </label>
                 <label
-                  >Run at <input name="scheduledAt" type="datetime-local" /><small
-                    >Leave empty to run as soon as a worker is available.</small
-                  ></label
+                  >Column separator
+                  <select name="delimiter">
+                    <option value=",">Comma</option>
+                    <option value=";">Semicolon</option>
+                    <option value="tab">Tab</option>
+                  </select>
+                </label>
+                <label class="check"
+                  ><input type="checkbox" name="deduplicate" checked />Remove duplicate rows</label
                 >
+              </fieldset>
+              <fieldset class="fields" data-type="email" aria-label="Email fields" hidden disabled>
+                <label
+                  >Recipient<input
+                    name="to"
+                    type="email"
+                    maxlength="254"
+                    required
+                    placeholder="name@example.com"
+                /></label>
+                <label
+                  >Subject<input name="subject" maxlength="160" required placeholder="Subject line"
+                /></label>
+                <label
+                  >Message<textarea
+                    name="body"
+                    rows="4"
+                    maxlength="10000"
+                    required
+                    placeholder="Write your email"
+                  ></textarea>
+                </label>
+                <p id="email-note" class="hint"></p>
+              </fieldset>
+              <details class="advanced">
+                <summary>Scheduling and retries</summary>
+                <div class="fields">
+                  <div class="pair">
+                    <label
+                      >Priority
+                      <select name="priority">
+                        <option value="1">1 · Highest</option>
+                        <option value="2">2 · High</option>
+                        <option value="3" selected>3 · Normal</option>
+                        <option value="4">4 · Low</option>
+                        <option value="5">5 · Lowest</option>
+                      </select>
+                    </label>
+                    <label
+                      >Max retries<input
+                        name="maxRetries"
+                        type="number"
+                        min="0"
+                        max="100"
+                        value="3"
+                        required
+                    /></label>
+                  </div>
+                  <label
+                    >Run at<input name="scheduledAt" type="datetime-local" /><small
+                      id="schedule-note"
+                      >Leave empty to run as soon as a worker is available.</small
+                    ></label
+                  >
+                </div>
+              </details>
+              <p class="form-message" id="form-message" role="status" hidden></p>
+              <div class="form-footer">
+                <button id="submit-button" class="primary" type="submit" disabled>
+                  Build PWA kit
+                </button>
+                <small id="job-note">ZIP available for 24 hours</small>
               </div>
-            </details>
-            <p class="form-message" id="form-message" role="status" hidden></p>
-            <div class="form-footer">
-              <button id="submit-button" class="primary" type="submit" disabled>
-                Submit job <span aria-hidden="true">↗</span>
-              </button>
-              <small id="job-note">Files available for 24 hours</small>
             </div>
           </form>
         </section>
         <section class="panel activity" aria-labelledby="activity-title">
           <div class="panel-title">
-            <h2 id="activity-title">Recent jobs</h2>
+            <div>
+              <h2 id="activity-title">Recent jobs</h2>
+              <p>Latest 30 submissions</p>
+            </div>
             <button id="refresh" class="secondary" type="button" disabled>Refresh</button>
           </div>
-          <p id="download-error" role="alert" hidden></p>
+          <dl class="totals">
+            <div>
+              <dt>In progress</dt>
+              <dd id="active-count">—</dd>
+            </div>
+            <div>
+              <dt>Completed</dt>
+              <dd id="complete-count">—</dd>
+            </div>
+            <div>
+              <dt>Failed</dt>
+              <dd id="failed-count">—</dd>
+            </div>
+          </dl>
+          <div class="filters">
+            <label
+              ><span>Tool</span
+              ><select id="filter-type">
+                <option value="">All tools</option>
+                <option value="image">Images and kits</option>
+                <option value="data">Data</option>
+                <option value="email">Email</option>
+              </select></label
+            >
+            <label
+              ><span>Status</span
+              ><select id="filter-status">
+                <option value="">All statuses</option>
+                <option value="active">In progress</option>
+                <option value="SUCCESS">Completed</option>
+                <option value="DEAD">Failed</option>
+                <option value="CANCELLED">Canceled</option>
+              </select></label
+            >
+          </div>
+          <p id="download-error" class="banner" role="alert" hidden></p>
           <p id="activity-message" class="empty" role="status">Connecting to TaskQueue…</p>
           <ul id="job-list" class="job-list" aria-label="Recent jobs"></ul>
         </section>
       </div>
     </main>
+    <dialog id="job-details" aria-labelledby="detail-title">
+      <div class="dialog-heading">
+        <h2 id="detail-title">Job details</h2>
+        <form method="dialog"><button class="secondary">Close</button></form>
+      </div>
+      <dl id="detail-fields"></dl>
+      <button id="copy-id" class="secondary" type="button">Copy job ID</button>
+    </dialog>
   </body>
 </html>

@@ -8,15 +8,20 @@ if [ "${1:-}" = studio ]; then
     echo 'Follow README installation to configure .env, then run pnpm build.' >&2
     exit 1
   fi
-  docker compose up -d postgres redis kafka-init
+  docker compose up -d postgres redis kafka-init mailpit
   if [ "$(docker wait tq-kafka-init)" != 0 ]; then
     echo 'Kafka setup failed. Check docker compose logs kafka-init.' >&2
     exit 1
   fi
   node --env-file=.env services/state-manager/dist/run-migrate.js
   echo 'Open http://127.0.0.1:3000/console/ when the gateway starts.'
-  echo 'Press Ctrl+C to stop the app. Run docker compose stop to stop infrastructure.'
-  TASKQUEUE_LOCAL_CONSOLE=1 exec node scripts/start.mjs
+  echo 'Open http://127.0.0.1:8025/ for the test inbox.'
+  echo 'Press Ctrl+C to stop the app. Run docker compose --profile studio stop to stop infrastructure.'
+  export TASKQUEUE_LOCAL_CONSOLE=1
+  export TASKQUEUE_SMTP_URL=smtp://127.0.0.1:1025
+  export TASKQUEUE_SMTP_FROM=studio@taskqueue.local
+  export TASKQUEUE_LOCAL_INBOX=1
+  exec node scripts/start.mjs
 fi
 
 entry="$root/services/cli/dist/index.js"

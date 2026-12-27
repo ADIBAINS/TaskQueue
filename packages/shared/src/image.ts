@@ -1,3 +1,5 @@
+import { isUploadId } from './studio.js';
+
 export const uploadTTL = 3600;
 export const outputTTL = 86400;
 export const uploadKey = (id: string) => `image:input:${id}`;
@@ -13,11 +15,7 @@ export function isRaster(bytes: Buffer): boolean {
 
 export function imageOptions(payload: Record<string, unknown>) {
   const { uploadId, appName, color, width, height, format, quality = 80 } = payload;
-  if (
-    typeof uploadId !== 'string' ||
-    !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(uploadId)
-  )
-    throw new Error('Invalid upload ID');
+  if (!isUploadId(uploadId)) throw new Error('Invalid upload ID');
   if (format === 'zip') {
     if (
       typeof appName !== 'string' ||

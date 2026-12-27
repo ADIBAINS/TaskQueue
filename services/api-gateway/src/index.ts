@@ -9,6 +9,10 @@ import { v4 as uuidv4, v5 as uuidv5 } from 'uuid';
 import type { Pool } from 'pg';
 import {
   imageOptions,
+  csvOptions,
+  csvInputKey,
+  csvOutputKey,
+  emailOptions,
   uploadKey,
   uploadTTL,
   outputKey,
@@ -97,6 +101,29 @@ export async function startAPIGateway(config: APIGatewayConfig): Promise<void> {
 
   const localConsole = localConsoleEnabled();
   app.use('/console', consoleRouter(config.jwtSecret, localConsole));
+
+  const smtpEnabled = Boolean(process.env.TASKQUEUE_SMTP_URL && process.env.TASKQUEUE_SMTP_FROM);
+  app.get('/console/capabilities', (_req, res) => {
+    res.set('Cache-Control', 'no-store').json({
+      email: smtpEnabled,
+      localInbox: smtpEnabled && localConsole && process.env.TASKQUEUE_LOCAL_INBOX === '1',
+    });
+  });
+
+  app.post(
+    '/uploads/csv',
+    authenticate(config.jwtSecret),
+    express.raw({ type: 'text/csv', limit: '2mb', inflate: false }),
+    async (req, res) => {
+      if (!Buffer.isBuffer(req.body) || !req.body.length) {
+        res.status(415).json({ error: 'Upload a nonempty UTF-8 CSV file' });
+        return;
+      }
+      const uploadId = uuidv4();
+      await redis.set(csvInputKey(uploadId), req.body, 'EX', uploadTTL);
+      res.set('Cache-Control', 'no-store').status(201).json({ uploadId });
+    },
+  );
 
   app.post(
     '/uploads',
@@ -190,17 +217,29 @@ export async function startAPIGateway(config: APIGatewayConfig): Promise<void> {
         return;
       }
 
-      if (type === 'image' && 'uploadId' in payload) {
-        try {
-          imageOptions(payload);
-        } catch (error) {
-          res.status(400).json({ error: (error as Error).message });
-          return;
-        }
-        if (scheduledAt && Date.parse(scheduledAt) > Date.now() + (uploadTTL - 60) * 1000) {
-          res.status(400).json({ error: 'Schedule uploaded images within 59 minutes' });
-          return;
-        }
+      const imageUpload = type === 'image' && 'uploadId' in payload;
+      const csvUpload = type === 'data' && payload.operation === 'clean-csv';
+      if (type === 'email' && payload.delivery === 'smtp' && !smtpEnabled) {
+        res
+          .status(503)
+          .json({ error: 'Email delivery is unavailable. Configure SMTP or run ./tq studio.' });
+        return;
+      }
+      try {
+        if (imageUpload) imageOptions(payload);
+        if (csvUpload) csvOptions(payload);
+        if (type === 'email' && payload.delivery === 'smtp') emailOptions(payload);
+      } catch (error) {
+        res.status(400).json({ error: (error as Error).message });
+        return;
+      }
+      if (
+        (imageUpload || csvUpload) &&
+        scheduledAt &&
+        Date.parse(scheduledAt) > Date.now() + (uploadTTL - 60) * 1000
+      ) {
+        res.status(400).json({ error: 'Schedule uploaded files within 59 minutes' });
+        return;
       }
 
       const job: PendingJob = {
@@ -331,16 +370,18 @@ export async function startAPIGateway(config: APIGatewayConfig): Promise<void> {
 
   app.get('/jobs/:id/download', authenticate(config.jwtSecret), async (req, res) => {
     const job = await findJob(req.params.id as string);
-    if (!job || job.type !== 'image' || !job.payload.uploadId || job.status !== 'SUCCESS') {
+    const csv = job?.type === 'data' && job.payload.operation === 'clean-csv';
+    const image = job?.type === 'image' && job.payload.uploadId;
+    if (!job || (!csv && !image) || job.status !== 'SUCCESS') {
       res.status(404).json({ error: 'No completed file for this job' });
       return;
     }
-    const output = await redis.getBuffer(outputKey(job.id));
+    const output = await redis.getBuffer(csv ? csvOutputKey(job.id) : outputKey(job.id));
     if (!output) {
-      res.status(410).json({ error: 'File expired. Submit the image again.' });
+      res.status(410).json({ error: 'File expired. Submit the original file again.' });
       return;
     }
-    const { format } = imageOptions(job.payload);
+    const format = csv ? 'zip' : imageOptions(job.payload).format;
     res
       .set('Cache-Control', 'private, no-store')
       .attachment(`taskqueue-${job.id}.${format}`)
@@ -378,7 +419,11 @@ export async function startAPIGateway(config: APIGatewayConfig): Promise<void> {
         scheduledAt,
         startedAt,
         completedAt,
-        ...(job.type === 'image' && job.payload.uploadId ? { payload: job.payload } : {}),
+        ...((job.type === 'image' && job.payload.uploadId) ||
+        (job.type === 'data' && job.payload.operation === 'clean-csv')
+          ? { payload: job.payload }
+          : {}),
+        ...(job.errorMessage ? { errorMessage: job.errorMessage } : {}),
         failedAt,
         createdAt,
         updatedAt,

@@ -1,4 +1,12 @@
-import { startWorker } from '@taskqueue/shared';
+import { cleanCsv } from './csv';
+import {
+  startWorker,
+  csvOptions,
+  csvInputKey,
+  csvOutputKey,
+  outputTTL,
+  getRedisClient,
+} from '@taskqueue/shared';
 import type { Job } from '@taskqueue/shared';
 
 const config = {
@@ -16,6 +24,19 @@ const config = {
 };
 
 startWorker(config, async (job: Job) => {
+  if (job.payload.operation === 'clean-csv') {
+    const options = csvOptions(job.payload);
+    const redis = getRedisClient(config.redis);
+    const input = await redis.getBuffer(csvInputKey(options.uploadId));
+    if (!input) return { success: false, error: 'CSV upload expired. Upload the file again.' };
+    const { output, report } = cleanCsv(input, options);
+    await redis.set(csvOutputKey(job.id), output, 'EX', outputTTL);
+    return {
+      success: true,
+      result: { recordsWritten: report.recordsWritten, rejected: report.invalidRecords.length },
+    };
+  }
+
   const { query, dataset, operation, filters, aggregation, limit } = job.payload as {
     query?: string;
     dataset?: string;

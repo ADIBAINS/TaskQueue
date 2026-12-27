@@ -5,8 +5,9 @@ accepts jobs through a REST API or CLI, prioritizes and schedules them, dispatch
 specialized worker pools, persists lifecycle state, and publishes live updates through
 WebSockets.
 
-**TaskQueue Studio** builds PWA starter kits and resizes uploaded images with Sharp.
-The email, data and URL-based image examples still simulate execution.
+**TaskQueue Studio** builds PWA starter kits, resizes images, cleans CSV files, and
+queues email through SMTP. The legacy CLI examples for email, data and URL-based
+image jobs still simulate execution.
 
 [Installation](#installation) · [Usage](#usage) · [High-level design](#high-level-design-hld) · [Low-level design](#low-level-design-lld)
 
@@ -54,7 +55,7 @@ stack, press Ctrl+C and run `docker compose down`.
 After installing dependencies, setting up `.env` and running `pnpm build`, use
 `./tq studio` in place of the Compose, migration and start commands above.
 Open [TaskQueue Studio](http://127.0.0.1:3000/console/) when the gateway starts.
-Press Ctrl+C to stop the app, then run `docker compose stop` to stop infrastructure.
+Press Ctrl+C to stop the app, then run `docker compose --profile studio stop` to stop infrastructure and the test inbox.
 Rebuild after source changes.
 
 - **PWA kit** — Upload a square logo, enter your project's name and choose a theme
@@ -63,11 +64,21 @@ Rebuild after source changes.
   if your project already has a service worker.
 - **Resize** — Choose maximum dimensions and export a JPEG, PNG, WebP or AVIF.
   The worker preserves aspect ratio and never enlarges smaller images.
+- **CSV** — Upload a UTF-8 file with named headers, choose a separator, and optionally
+  remove duplicates. Download cleaned CSV and a JSON report with rejected records
+  and missing values. The limits are 2 MiB, 200 columns, and 20,000 data records.
+  The output escapes spreadsheet formula prefixes.
+- **Email** — Queue a plain-text test message and open the Mailpit inbox. The local
+  Studio launcher binds the inbox and SMTP ports to loopback. For delivery through
+  your own SMTP server, set `TASKQUEUE_SMTP_URL` and `TASKQUEUE_SMTP_FROM` in both
+  the API gateway and email worker environments. SMTP retries can deliver duplicates.
+- **Recent jobs** — Filter the latest 30 jobs by type and status. Select a job to
+  inspect its ID, timing, retries, and error details.
 - **Install Studio** — Use Install app when offered or your browser's install menu.
   The public shell works offline. Processing and downloads need a running backend.
   Installing another project requires serving that project's files separately.
 
-Uploads accept PNG, JPEG and WebP up to 8 MiB and 32 megapixels. Redis holds inputs
+Image uploads accept PNG, JPEG and WebP up to 8 MiB and 32 megapixels. Redis holds inputs
 for one hour and results up to 16 MiB for 24 hours. Job metadata remains in the queue
 history. All authenticated users share this workspace and can download its outputs.
 Use trusted files on a private deployment. The local launcher enables

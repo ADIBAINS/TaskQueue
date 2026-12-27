@@ -1,4 +1,5 @@
-import { startWorker } from '@taskqueue/shared';
+import nodemailer from 'nodemailer';
+import { startWorker, emailOptions } from '@taskqueue/shared';
 import type { Job } from '@taskqueue/shared';
 
 const config = {
@@ -15,7 +16,37 @@ const config = {
   metricsPort: parseInt(process.env.METRICS_PORT || '3600', 10),
 };
 
+const smtpUrl = process.env.TASKQUEUE_SMTP_URL;
+const from = process.env.TASKQUEUE_SMTP_FROM;
+const transport = smtpUrl && from ? nodemailer.createTransport(smtpUrl) : undefined;
+
 startWorker(config, async (job: Job) => {
+  if (job.payload.delivery === 'smtp') {
+    if (!transport || !from)
+      return { success: false, error: 'The email worker has no SMTP configuration' };
+    const message = emailOptions(job.payload);
+    // A stable Message-ID helps identify duplicate deliveries if an attempt is retried.
+    const messageId = `<${job.id}@taskqueue.local>`;
+    try {
+      const receipt = await transport.sendMail({
+        ...message,
+        from,
+        messageId,
+        disableFileAccess: true,
+        disableUrlAccess: true,
+      });
+      return { success: true, result: { messageId: receipt.messageId } };
+    } catch (error) {
+      const code = (error as { responseCode?: number }).responseCode;
+      return {
+        success: false,
+        error: code
+          ? `SMTP rejected the message (code ${code})`
+          : 'SMTP delivery failed. Check the worker configuration.',
+      };
+    }
+  }
+
   const { to, subject, body, cc, bcc, template, templateData } = job.payload as {
     to?: string;
     subject?: string;
